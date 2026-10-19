@@ -317,9 +317,26 @@ def load_tokenizer(model_id: str, model_cfg: dict):
     return tok
 
 
-def load_causal_lm(model_id: str, model_cfg: dict):
-    """加载 causal LM；attn_implementation 自动降级：指定值 -> sdpa -> eager."""
+def load_causal_lm(model_id: str, model_cfg: dict, parallel_cfg: dict | None = None):
+    """加载 causal LM；attn_implementation 自动降级：指定值 -> sdpa -> eager.
+
+     parallel_cfg.ulysses_sp_size > 1 时，先注册 DeepSpeed Ulysses attention
+    （必须在 from_pretrained 之前；需要 GPU + torch.distributed 已初始化）。
+    """
     from transformers import AutoModelForCausalLM
+
+    sp_size = int((parallel_cfg or {}).get("ulysses_sp_size", 1) or 1)
+    if sp_size > 1:
+        from mfschat.train.args import ModelArgs, ParallelArgs
+        from mfschat.train.parallel.ulysses import register_ulysses_attention
+
+        register_ulysses_attention(
+            ModelArgs.from_dict({"model_name_or_path": model_id}),
+            ParallelArgs.from_dict(dict(parallel_cfg)),
+            max_length=model_cfg.get("max_seq_length", 4096),
+            micro_batch_size=model_cfg.get("micro_batch_size", 1),
+            attn_implementation="sdpa",
+        )
 
     dtype = _resolve_dtype(model_cfg.get("dtype", "bfloat16"))
     attn = model_cfg.get("attn_implementation", "auto")
@@ -477,22 +494,20 @@ def make_reward_adapters(reward_names: list[str], reward_kwargs: dict) -> list:
 
 
 # ---------------------------------------------------------------- 训练参数
-def build_ds_config(parallel_cfg: dict, dtype_str: str) -> dict | None:
-    """DeepSpeed ZeRO 配置；非 deepspeed backend 返回 None."""
+def build_ds_config(
+    parallel_cfg: dict, dtype_str: str, train_cfg: dict | None = None
+) -> dict | None:
+    """DeepSpeed ZeRO 配置；非 deepspeed backend 返回 None.
+
+    委托给 mfschat.train.parallel.deepspeed 的完整版（train_micro_batch_size、
+    optimizer、ZeRO++ 等全量字段）；train_cfg 缺省时用最小默认，保证
+    HF DeepSpeed 集成所需的 train_micro_batch_size_per_gpu 存在。
+    """
     if parallel_cfg.get("backend", "deepspeed") != "deepspeed":
         return None
-    zero_stage = parallel_cfg.get("zero_stage", 2)
-    ds: dict[str, Any] = {"zero_optimization": {"stage": zero_stage}}
-    if parallel_cfg.get("cpu_offload"):
-        ds["zero_optimization"]["offload_optimizer"] = {"device": "cpu"}
-        ds["zero_optimization"]["offload_param"] = {"device": "cpu"}
-    if dtype_str == "bfloat16":
-        ds["bf16"] = {"enabled": True}
-    elif dtype_str == "float16":
-        ds["fp16"] = {"enabled": True}
-    if "gradient_clipping" in parallel_cfg:
-        ds["gradient_clipping"] = parallel_cfg["gradient_clipping"]
-    return ds
+    from mfschat.train.parallel.deepspeed import build_ds_config_from_dict
+
+    return build_ds_config_from_dict(parallel_cfg, train_cfg or {}, dtype_str)
 
 
 def filtered_kwargs(cls, kwargs: dict) -> dict:
@@ -523,12 +538,33 @@ def build_training_args(cfg, train_cfg: dict, **overrides):
     use_bf16 = dtype_str == "bfloat16" and torch.cuda.is_available()
     use_fp16 = dtype_str == "float16" and torch.cuda.is_available()
     parallel_cfg = section(cfg, "parallel")
-    ds_config = build_ds_config(parallel_cfg, dtype_str)
+    backend = parallel_cfg.get("backend", "deepspeed")
+    ds_config = build_ds_config(parallel_cfg, dtype_str, train_cfg)
     if ds_config and not torch.cuda.is_available():
         raise RuntimeError(
             "DeepSpeed ZeRO 需要 GPU，当前无 CUDA；"
             "请在 GPU 机器运行，或 parallel.backend 改为 none/fsdp2。"
         )
+    fsdp_mode, fsdp_config = None, None
+    if backend == "fsdp2":
+        from mfschat.train.args import ParallelArgs, TrainArgs
+        from mfschat.train.parallel.fsdp2 import build_fsdp_config
+
+        if not torch.cuda.is_available():
+            raise RuntimeError(
+                "FSDP2 需要 GPU，当前无 CUDA；请在 GPU 机器运行，或 parallel.backend 改为 none。"
+            )
+        fsdp_mode, fsdp_config = build_fsdp_config(
+            ParallelArgs.from_dict(dict(parallel_cfg)),
+            TrainArgs.from_dict(dict(train_cfg)),
+            transformer_layer_cls=parallel_cfg.get("transformer_layer_cls"),
+        )
+    elif backend == "deepspeed" and int(parallel_cfg.get("ulysses_sp_size", 1) or 1) > 1:
+        # DeepSpeed Ulysses：ds config 加 sequence_parallel_size；
+        # attention 替换在 load_causal_lm（register_ulysses_attention）里完成
+        from mfschat.train.parallel.ulysses import enable_deepspeed_ulysses
+
+        enable_deepspeed_ulysses(ds_config, int(parallel_cfg["ulysses_sp_size"]))
     report_to = train_cfg.get("report_to", "none")
     if isinstance(report_to, str):
         report_to = [report_to] if report_to != "none" else []
@@ -552,6 +588,9 @@ def build_training_args(cfg, train_cfg: dict, **overrides):
     )
     if ds_config:
         kwargs["deepspeed"] = ds_config
+    if fsdp_mode:
+        kwargs["fsdp"] = fsdp_mode
+        kwargs["fsdp_config"] = fsdp_config
     kwargs.update(overrides)
     return TrainingArguments(**filtered_kwargs(TrainingArguments, kwargs))
 

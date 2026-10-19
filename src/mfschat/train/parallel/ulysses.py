@@ -28,18 +28,14 @@ DS_SEQUENCE_PARALLEL_KEY = "sequence_parallel_size"
 def enable_deepspeed_ulysses(ds_config: dict[str, Any], sp_size: int) -> dict[str, Any]:
     """在已生成的 deepspeed config dict 上打开 Ulysses 序列并行（原地修改并返回）。
 
+    纯 dict 操作，不要求 deepspeed 已安装（config 生成阶段可用）；
+    真正训练时 register_ulysses_attention 会做可用性检查。
+
     :param ds_config: build_ds_config() 的产物。
     :param sp_size: 序列并行度，必须 >1 且整除 GPU 总数。
     """
     if sp_size <= 1:
         raise ValueError(f"sp_size 必须 > 1 才需要启用 Ulysses，got {sp_size}")
-    try:
-        import deepspeed  # noqa: F401  仅做可用性检查
-    except ImportError as e:
-        raise ImportError(
-            "ulysses_sp_size > 1 需要 deepspeed（含 sequence parallel 支持）："
-            "pip install 'mfschat[deepspeed]'"
-        ) from e
     ds_config[DS_SEQUENCE_PARALLEL_KEY] = sp_size
     return ds_config
 

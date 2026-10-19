@@ -67,8 +67,8 @@ def build_ds_config(
                 "max_in_cpu": 1e9,
             }
         if parallel.zeropp:
-            # ZeRO++：分层 allgather + 量化权重/梯度，降低跨机通信
-            zero["zero_hierarchical_allgather"] = True
+            # ZeRO++：量化权重/梯度降低跨机通信（deepspeed>=0.14 的官方开关）；
+            # 注：旧版文档中的 zero_hierarchical_allgather 在 0.19 已不存在
             zero["zero_quantized_weights"] = True
             zero["zero_quantized_gradients"] = True
     elif parallel.zeropp:
@@ -112,3 +112,14 @@ def build_ds_config(
             },
         }
     return cfg
+
+
+def build_ds_config_from_dict(
+    parallel_cfg: dict[str, Any],
+    train_cfg: dict[str, Any],
+    dtype_str: str = "bfloat16",
+) -> dict[str, Any]:
+    """dict 版入口（给 train/stages 用）：dict -> Args -> 完整版 build_ds_config."""
+    parallel = ParallelArgs.from_dict(dict(parallel_cfg or {}))
+    train = TrainArgs.from_dict(dict(train_cfg or {}))
+    return build_ds_config(parallel, train, dtype=dtype_str or "bfloat16")

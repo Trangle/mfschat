@@ -27,6 +27,7 @@ def megatron_extra_args(parallel: ParallelArgs) -> list[str]:
     例如 tp_size=4, pp_size=2, ulysses_sp_size=2：
       --tensor-model-parallel-size 4 --pipeline-model-parallel-size 2
       --sequence-parallel
+    cp_size>1 时追加 --context-parallel-size（Megatron 原生 CP，5D）。
     """
     if parallel.backend != "megatron":
         raise ValueError(
@@ -41,6 +42,8 @@ def megatron_extra_args(parallel: ParallelArgs) -> list[str]:
     if parallel.ulysses_sp_size > 1:
         # Megatron 的 sequence-parallel 与 TP 绑定（TP 组内切序列）
         args.append("--sequence-parallel")
+    if int(getattr(parallel, "cp_size", 1) or 1) > 1:
+        args += ["--context-parallel-size", str(parallel.cp_size)]
     return args
 
 

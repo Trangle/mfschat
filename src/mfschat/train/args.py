@@ -133,6 +133,7 @@ class ParallelArgs:
     ulysses_sp_size: int = 1  # Ulysses 序列并行度（>1 时启用）
     tp_size: int = 1  # Megatron tensor 并行度
     pp_size: int = 1  # Megatron pipeline 并行度
+    cp_size: int = 1  # Megatron context 并行度（>1 时 --context-parallel-size，5D）
 
     @classmethod
     def from_dict(cls, d: dict[str, Any]) -> ParallelArgs:

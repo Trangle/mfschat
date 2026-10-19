@@ -123,7 +123,8 @@ def t_ds_zero3_cpu_offload_zeropp():
     assert z["stage"] == 3
     assert z["offload_optimizer"]["device"] == "cpu"
     assert z["offload_param"]["device"] == "cpu"
-    assert z["zero_hierarchical_allgather"] is True
+    # ZeRO++ 官方开关（deepspeed 0.19 实测：zero_hierarchical_allgather 已不存在）
+    assert "zero_hierarchical_allgather" not in z
     assert z["zero_quantized_weights"] is True
     assert z["zero_quantized_gradients"] is True
     assert cfg["bf16"]["enabled"] is True
@@ -186,14 +187,10 @@ def t_fsdp2_mapping():
 # ---------- ulysses ----------
 
 
-def t_ulysses_no_deepspeed():
-    # 本机无 deepspeed，应得清晰 ImportError 而非其他错
-    try:
-        enable_deepspeed_ulysses({}, 2)
-    except ImportError as e:
-        assert "deepspeed" in str(e).lower()
-    else:
-        raise AssertionError("无 deepspeed 时应抛 ImportError")
+def t_ulysses_pure_dict_op():
+    # enable_deepspeed_ulysses 是纯 dict 操作，不要求 deepspeed 已安装
+    cfg = enable_deepspeed_ulysses({"zero_optimization": {"stage": 2}}, 2)
+    assert cfg["sequence_parallel_size"] == 2
 
 
 def t_ulysses_bad_sp():
@@ -225,6 +222,15 @@ def t_megatron_passthrough():
         "--pipeline-model-parallel-size",
         "1",
     ]
+    par3 = ParallelArgs(backend="megatron", tp_size=4, pp_size=1, cp_size=2)
+    assert megatron_extra_args(par3) == [
+        "--tensor-model-parallel-size",
+        "4",
+        "--pipeline-model-parallel-size",
+        "1",
+        "--context-parallel-size",
+        "2",
+    ]
     try:
         megatron_extra_args(ParallelArgs(backend="deepspeed"))
     except ValueError:
@@ -233,13 +239,82 @@ def t_megatron_passthrough():
         raise AssertionError("backend 非 megatron 应抛 ValueError")
 
 
+# ---------- ds config 对 deepspeed 0.19 schema 的校验 ----------
+
+# deepspeed-0.19.7/deepspeed/runtime/zero/config.py DeepSpeedZeroConfig 的字段
+# （2026-10-19 从 sdist 实测提取），未知 key 会被 DS 拒绝
+_DS_ZERO_FIELDS = {
+    "stage",
+    "allgather_partitions",
+    "allgather_bucket_size",
+    "overlap_comm",
+    "overlap_allgather",
+    "reduce_scatter",
+    "reduce_bucket_size",
+    "contiguous_gradients",
+    "ignore_unused_parameters",
+    "round_robin_gradients",
+    "zero_hpz_partition_size",
+    "zero_quantized_weights",
+    "zero_quantized_nontrainable_weights",
+    "zero_quantized_gradients",
+    "memory_efficient_linear",
+    "override_module_apply",
+    "zeropp_loco_param",
+    "log_trace_cache_warnings",
+    "enable_sanity_checks",
+    "offload_param",
+    "offload_optimizer",
+    "cpu_offload_param",
+    "cpu_offload",
+    "sub_group_size",
+    "elastic_checkpoint",
+    "ignore_unused_parameters",
+    "pin_memory",
+    "allgather_sequential",
+}
+
+
+def t_ds_keys_match_deepspeed_schema():
+    from mfschat.train.parallel.deepspeed import build_ds_config_from_dict
+
+    for stage, extra in [
+        (1, {}),
+        (2, {"cpu_offload": True}),
+        (3, {"nvme_offload": True, "zeropp": True}),
+    ]:
+        cfg = build_ds_config_from_dict(
+            {"backend": "deepspeed", "zero_stage": stage, **extra},
+            {"lr": 1e-4, "batch_size": 2, "grad_accum": 4},
+            "bfloat16",
+        )
+        z = cfg["zero_optimization"]
+        unknown = set(z) - _DS_ZERO_FIELDS
+        assert not unknown, f"stage={stage} 未知 zero key: {unknown}"
+        # HF DeepSpeed 集成必需的 batch 字段
+        assert cfg["train_micro_batch_size_per_gpu"] == 2
+        assert cfg["gradient_accumulation_steps"] == 4
+    # _common 的 build_ds_config 委托给完整版
+    from mfschat.train.stages._common import build_ds_config as common_build_ds
+
+    c = common_build_ds({"backend": "deepspeed", "zero_stage": 2}, "bfloat16", {"batch_size": 1})
+    assert c["train_micro_batch_size_per_gpu"] == 1
+    assert common_build_ds({"backend": "fsdp2"}, "bfloat16") is None
+
+
 def t_megatron_missing_pkg():
+    # hf_to_megatron 已做实（torch 直写，不依赖 megatron-lm）：
+    # 不存在目录应报清晰的 ValueError；缺 safetensors 则跳过
+    try:
+        import safetensors  # noqa: F401
+    except ImportError:
+        return "skip"
     try:
         hf_to_megatron("/tmp/a", "/tmp/b", ParallelArgs(backend="megatron"))
-    except ImportError as e:
-        assert "megatron-lm" in str(e)
+    except ValueError as e:
+        assert "不存在" in str(e)
     else:
-        raise AssertionError("无 megatron-lm 时应抛 ImportError（清晰指引）")
+        raise AssertionError("缺目录时应抛 ValueError")
 
 
 # ---------- lora ----------
@@ -383,9 +458,10 @@ TESTS = [
     ("ds 非法 stage", t_ds_bad_stage),
     ("ds 双 offload 互斥", t_ds_both_offload),
     ("fsdp2 映射", t_fsdp2_mapping),
-    ("ulysses 缺 deepspeed 提示", t_ulysses_no_deepspeed),
+    ("ulysses 纯 dict 操作", t_ulysses_pure_dict_op),
     ("ulysses 非法 sp_size", t_ulysses_bad_sp),
     ("megatron 参数直通", t_megatron_passthrough),
+    ("ds key 对齐 deepspeed0.19", t_ds_keys_match_deepspeed_schema),
     ("megatron 缺包提示", t_megatron_missing_pkg),
     ("lora 类型归一化", t_lora_ftype_normalize),
     ("lora target 解析", t_lora_target_default_and_list),

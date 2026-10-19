@@ -231,6 +231,23 @@ def launch_ui(
         except Exception as e:
             return f"❌ lm-eval 失败：{e}"
 
+    def on_lighteval(tasks, model_path, ev_model_path, max_samples):
+        from ..eval.runner import run_lighteval
+
+        mp = (model_path or "").strip() or (ev_model_path or "").strip()
+        if not mp:
+            return "❌ 请填写模型路径"
+        try:
+            res = run_lighteval(
+                tasks.strip(),
+                mp,
+                max_samples=int(max_samples) if max_samples else None,
+            )
+            lines = [f"{t}: {v}" for t, v in res.items()]
+            return "✅ LightEval 完成：\n" + "\n".join(lines)
+        except Exception as e:
+            return f"❌ LightEval 失败：{e}"
+
     with gr.Blocks(title="mfschat 训练平台") as demo:
         gr.Markdown(
             "# mfschat 训练平台\nSFT / DPO / GRPO / RLOO / OPD / MOPD 训练 · 推理 · 导出 · 评测"
@@ -336,5 +353,16 @@ def launch_ui(
             btn_lm = gr.Button("跑 lm-eval")
             lm_status = gr.Textbox(label="状态", lines=6)
             btn_lm.click(on_lm_eval, inputs=[lm_tasks, lm_args], outputs=lm_status)
+            gr.Markdown("### LightEval 标准评测")
+            le_tasks = gr.Textbox(
+                label="tasks", value="lighteval|mmlu|0|0", placeholder="lighteval|mmlu|0|0"
+            )
+            le_model = gr.Textbox(label="模型路径（默认用上方 eval 模型）", placeholder="")
+            le_max = gr.Number(value=0, label="max_samples（0=全量）", precision=0)
+            btn_le = gr.Button("跑 LightEval")
+            le_status = gr.Textbox(label="状态", lines=8)
+            btn_le.click(
+                on_lighteval, inputs=[le_tasks, le_model, ev_model, le_max], outputs=le_status
+            )
 
     demo.launch(server_name=server_name, server_port=server_port, share=share, **kwargs)

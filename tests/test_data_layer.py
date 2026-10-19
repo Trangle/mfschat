@@ -521,6 +521,48 @@ def test_manifest_roundtrip(tmp_path):
     assert "demo" in man.to_yaml()
 
 
+# ------------------------------------------------- flywheel（badcase 回流）
+def test_flywheel_collect_badcases(tmp_path):
+    from mfschat.data.samples.flywheel import collect_badcases, dedup_against
+
+    eval_p = tmp_path / "eval.jsonl"
+    eval_p.write_text(
+        "\n".join(
+            json.dumps(r, ensure_ascii=False)
+            for r in [
+                {"prompt": "1+1=?", "reference": "2", "prediction": "3", "score": 0},
+                {"prompt": "2+2=?", "reference": "4", "prediction": "4", "score": 1},
+                {
+                    "messages": [{"role": "user", "content": "hi"}],
+                    "reference": "hello",
+                    "prediction": "hey",
+                    "score": 0,
+                },
+            ]
+        ),
+        encoding="utf-8",
+    )
+    out_p = str(tmp_path / "bad.jsonl")
+    info = collect_badcases(str(eval_p), out_p, threshold=1.0)
+    assert info["n_eval"] == 3 and info["n_badcase"] == 2
+    rows = [json.loads(line) for line in open(out_p, encoding="utf-8")]
+    # prompt 行转 messages + 参考答案进 assistant
+    assert rows[0]["messages"][0]["content"] == "1+1=?"
+    assert rows[0]["messages"][-1] == {"role": "assistant", "content": "2"}
+    assert rows[0]["meta"]["wrong_prediction"] == "3"
+    # 已有 messages 的行保留原样，只补 assistant
+    assert rows[1]["messages"][0]["content"] == "hi"
+
+    # dedup_against：与已有训练数据去重
+    train_p = tmp_path / "train.jsonl"
+    train_p.write_text(
+        json.dumps({"messages": [{"role": "user", "content": "1+1=?"}]}, ensure_ascii=False),
+        encoding="utf-8",
+    )
+    kept = dedup_against(rows, [str(train_p)])
+    assert len(kept) == 1 and kept[0]["messages"][0]["content"] == "hi"
+
+
 # ------------------------------------------------- data 包顶层可 import（无重依赖）
 def test_data_package_imports_clean():
     """子进程隔离验证：import mfschat.data 不得引入 torch/transformers。"""

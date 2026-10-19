@@ -1,10 +1,12 @@
 """评测入口.
 
-两条路：
+三条路：
 1. run_eval：本地 jsonl 问答集打分——调 serve engine 逐条生成，结果写 jsonl。
    每行输入：{"prompt": "..."} 或 {"messages": [...]}，可选 "reference"。
    每行输出：原字段 + {"prediction": "..."}。
 2. run_lm_eval：lm-eval 集成（懒导入），跑标准 benchmark（如 mmlu/ceval）。
+3. run_lighteval：LightEval 集成（懒导入，lighteval>=0.8），
+   HF 官方新评测框架，支持自定义任务目录与 accelerate 并行。
 """
 
 from __future__ import annotations
@@ -139,3 +141,60 @@ def run_lm_eval(
         }
         print(f"  {task}: {main}")
     return results
+
+
+def run_lighteval(
+    tasks: str,
+    model_path: str,
+    output_dir: str = "lighteval_results",
+    batch_size: int | None = None,
+    max_samples: int | None = None,
+    custom_tasks: str | None = None,
+    dtype: str = "bfloat16",
+    trust_remote_code: bool = True,
+) -> dict[str, Any]:
+    """LightEval 标准评测（懒导入，lighteval 0.13 实测 API）.
+
+    :param tasks: LightEval 任务串，如 "lighteval|mmlu|0|0"，多任务用逗号分隔。
+    :param model_path: 模型路径或 HF id。
+    :param output_dir: 结果输出目录。
+    :param max_samples: 每任务最多样本（冒烟用）。
+    :param custom_tasks: 自定义任务目录（LightEval 自定义任务）。
+    :return: pipeline.final_dict（任务 -> 指标）。
+    """
+    try:
+        from lighteval.logging.evaluation_tracker import EvaluationTracker
+        from lighteval.models.transformers.transformers_model import (
+            TransformersModelConfig,
+        )
+        from lighteval.pipeline import ParallelismManager, Pipeline, PipelineParameters
+    except ImportError as e:
+        raise ImportError(
+            f"LightEval 评测需要 lighteval：pip install 'mfschat[lighteval]'，原始错误：{e}"
+        ) from e
+
+    tracker = EvaluationTracker(output_dir=output_dir, save_details=True)
+    pipeline = Pipeline(
+        tasks=tasks,
+        pipeline_parameters=PipelineParameters(
+            launcher_type=ParallelismManager.ACCELERATE,
+            max_samples=max_samples,
+            custom_tasks_directory=custom_tasks,
+        ),
+        evaluation_tracker=tracker,
+        model_config=TransformersModelConfig(
+            model_name=model_path,
+            dtype=dtype,
+            batch_size=batch_size,
+            trust_remote_code=trust_remote_code,
+        ),
+    )
+    pipeline.evaluate()
+    pipeline.save_and_push_results()
+    final = pipeline.final_dict or {}
+    print("[mfschat] lighteval results:")
+    for task, scores in final.items():
+        if isinstance(scores, dict):
+            main = {k: round(v, 4) for k, v in scores.items() if isinstance(v, (int, float))}
+            print(f"  {task}: {main}")
+    return final

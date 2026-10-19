@@ -61,6 +61,7 @@ unsloth = ["unsloth>=2025.10.1"]
 megatron = []
 # 评测
 eval = ["lm-eval>=0.4.9"]
+lighteval = ["lighteval>=0.13.0"]
 # 以下为代码内错误指引中引用的 extras（多为核心依赖的别名，保证指引有效）
 lora = ["peft>=0.17"]
 qlora = ["bitsandbytes>=0.45"]

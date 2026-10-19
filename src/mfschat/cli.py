@@ -93,6 +93,30 @@ def data_inspect(
         console.print(msgs)
 
 
+@data_app.command("flywheel")
+def data_flywheel(
+    eval_path: str = typer.Option(..., "--eval", "-e", help="run_eval 产物 jsonl"),
+    output: str = typer.Option(..., "--output", "-o", help="回流数据输出 jsonl"),
+    threshold: float = typer.Option(1.0, help="score < threshold 视为 badcase"),
+    dedup: str = typer.Option(None, help="去重参照的已有训练数据文件（逗号分隔）"),
+):
+    """数据飞轮：eval badcase 回流训练数据"""
+    import json
+
+    from mfschat.data.samples.flywheel import collect_badcases, dedup_against
+
+    info = collect_badcases(eval_path, output, threshold=threshold)
+    if dedup:
+        rows = [json.loads(line) for line in open(output, encoding="utf-8") if line.strip()]
+        kept = dedup_against(rows, [p.strip() for p in dedup.split(",")])
+        with open(output, "w", encoding="utf-8") as f:
+            for r in kept:
+                f.write(json.dumps(r, ensure_ascii=False) + "\n")
+        info["n_deduped"] = len(rows) - len(kept)
+        info["n_badcase"] = len(kept)
+    console.print(f"[green]飞轮回流完成：{info}[/green]")
+
+
 export_app = typer.Typer(help="模型导出工具", no_args_is_help=True)
 app.add_typer(export_app, name="export")
 

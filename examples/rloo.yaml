@@ -1,0 +1,30 @@
+# RLOO 在线 RL 示例（TRL RLOOTrainer，无 critic，leave-one-out 基线）
+# 用法：mfschat train --config examples/rloo.yaml
+# 注：TRL 1.x 已移除 PPOTrainer，在线 RL 官方路线为 RLOO / GRPO。
+stage: rloo
+
+model:
+  model_name_or_path: Qwen/Qwen2.5-7B-Instruct
+  dtype: bfloat16
+
+data:
+  data_files: ["data/math_prompts.jsonl"]
+  format: openai_messages
+  max_length: 2048
+
+rl:
+  num_generations: 4
+  max_completion_length: 512
+  beta: 0.05
+  temperature: 1.0
+  reward_names:
+    - math_accuracy
+    - format_reward
+  reward_weights:
+    math_accuracy: 1.0
+    format_reward: 0.2
+
+train:
+  lr: 1.0e-6
+  epochs: 1
+  batch_size: 4

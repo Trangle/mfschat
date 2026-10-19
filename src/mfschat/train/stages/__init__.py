@@ -1,6 +1,6 @@
 """训练 stages 入口：import 即注册全部 stage."""
 
-from . import dpo, grpo, kto, mopd, opd, pt, rm, sft
+from . import dpo, grpo, kto, mopd, opd, pt, rloo, rm, sft
 from .base import STAGE_REGISTRY, StageConfig, register_stage, run_stage
 
 __all__ = [
@@ -13,6 +13,7 @@ __all__ = [
     "opd",
     "pt",
     "register_stage",
+    "rloo",
     "rm",
     "run_stage",
     "sft",

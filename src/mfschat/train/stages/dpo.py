@@ -10,7 +10,11 @@ cfg.extra 参数（-> 默认值）：
     data.format: auto | dpo_pairwise -> auto
     data.max_length: int -> 4096
     dpo.beta: float -> 0.1
-    dpo.loss_type: sigmoid | hinge | ipo | simpo | ... -> sigmoid
+    dpo.loss_type: str | list[str] -> sigmoid（TRL 1.15 DPOTrainer 支持 15 种，
+        可组合：sigmoid / hinge / ipo / exo_pair / nca_pair / robust /
+        bco_pair / sppo_hard / aot / aot_unpaired / apo_zero / apo_down /
+        discopop / sft / sigmoid_norm；TRL 已移除 PPOTrainer，在线 RL 走 rloo/grpo）
+    dpo.loss_weights: list[float] | None -> None（多 loss 组合权重，与 loss_type 对齐）
     dpo.sync_ref_steps: int -> 500（<=0 则关闭回调同步）
     dpo.precompute_ref_log_probs: bool -> False
     lora.*: 同 sft（DPO 同样支持 LoRA）
@@ -116,6 +120,9 @@ def run(cfg: StageConfig) -> None:
     model = maybe_apply_lora(model, cfg)
 
     base_args = build_training_args(cfg, train_cfg)
+    loss_type = dpo_cfg.get("loss_type", "sigmoid")
+    if isinstance(loss_type, str):
+        loss_type = [loss_type]
     dpo_kwargs = dict(
         output_dir=base_args.output_dir,
         learning_rate=base_args.learning_rate,
@@ -133,7 +140,8 @@ def run(cfg: StageConfig) -> None:
         gradient_checkpointing=base_args.gradient_checkpointing,
         deepspeed=base_args.deepspeed,
         beta=dpo_cfg.get("beta", 0.1),
-        loss_type=dpo_cfg.get("loss_type", "sigmoid"),
+        loss_type=loss_type,
+        loss_weights=dpo_cfg.get("loss_weights"),
         max_length=data_cfg.get("max_length", 4096),
         precompute_ref_log_probs=dpo_cfg.get("precompute_ref_log_probs", False),
         ref_model_sync_steps=dpo_cfg.get("ref_model_sync_steps", 0),

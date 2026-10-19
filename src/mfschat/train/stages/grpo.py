@@ -79,21 +79,10 @@ def resolve_grpo_loss(loss_type: str, importance_sampling_level: str) -> tuple[s
 
 
 def _make_reward_adapters(reward_names: list[str], reward_kwargs: dict) -> list:
-    """注册表 reward -> TRL reward 函数适配器（多维分数合成一维）。"""
-    from mfschat.data.rewards import combine_scores, get_reward
+    """向后兼容别名，见 _common.make_reward_adapters."""
+    from ._common import make_reward_adapters
 
-    adapters = []
-    for name in reward_names:
-        fn = get_reward(name)  # 未注册名直接抛 KeyError，明示可用名单
-        fn_kw = dict(reward_kwargs.get(name, {}) or {})
-
-        def _adapter(prompts, completions, _fn=fn, _kw=fn_kw, **kw):
-            dims = _fn(prompts, completions, **{**_kw, **kw})
-            return combine_scores(dims)
-
-        _adapter.__name__ = f"reward_{name}"
-        adapters.append(_adapter)
-    return adapters
+    return make_reward_adapters(reward_names, reward_kwargs)
 
 
 def _build_online_filter_trainer(base_cls, num_generations: int):

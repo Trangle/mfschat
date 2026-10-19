@@ -31,10 +31,14 @@ __all__ = [
     "grpo_rows",
     "kto_rows",
     "load_causal_lm",
+    "load_processor",
     "load_tokenizer",
+    "load_vlm",
+    "make_reward_adapters",
     "maybe_apply_lora",
     "maybe_muon_optimizers",
     "msgs_to_dicts",
+    "sample_has_images",
     "pack_tokenized",
     "read_records",
     "render_chat",
@@ -340,6 +344,65 @@ def load_causal_lm(model_id: str, model_cfg: dict):
     raise RuntimeError("模型加载失败，sdpa/eager 均不可用")
 
 
+def load_vlm(model_id: str, model_cfg: dict):
+    """加载视觉-语言模型；auto_class 可指定 transformers 类名."""
+    from transformers import AutoModelForCausalLM
+
+    dtype = _resolve_dtype(model_cfg.get("dtype", "bfloat16"))
+    base = dict(
+        trust_remote_code=model_cfg.get("trust_remote_code", True),
+        torch_dtype=dtype,
+        low_cpu_mem_usage=True,
+    )
+    candidates: list[str] = []
+    if model_cfg.get("auto_class"):
+        candidates.append(model_cfg["auto_class"])
+    candidates += ["AutoModelForImageTextToText", "AutoModelForVision2Seq"]
+    tried = []
+    import transformers
+
+    for name in candidates:
+        if name in tried:
+            continue
+        tried.append(name)
+        cls = getattr(transformers, name, None)
+        if cls is None:
+            continue
+        try:
+            return cls.from_pretrained(model_id, **base)
+        except Exception as e:  # noqa: BLE001
+            print(f"[mfschat] {name} 加载失败，尝试下一个: {str(e)[:160]}")
+    # 实在没有 VLM 类时退回 causal（纯文本 backbone 场景）
+    print("[mfschat] 无可用 VLM 类，退回 AutoModelForCausalLM")
+    return AutoModelForCausalLM.from_pretrained(model_id, **base)
+
+
+def load_processor(model_id: str, model_cfg: dict):
+    """加载 HF processor（VLM 用）；失败返回 None（用纯 tokenizer 路径）."""
+    try:
+        from transformers import AutoProcessor
+
+        return AutoProcessor.from_pretrained(
+            model_id, trust_remote_code=model_cfg.get("trust_remote_code", True)
+        )
+    except Exception as e:  # noqa: BLE001
+        print(f"[mfschat] processor 加载失败，走纯文本路径: {str(e)[:160]}")
+        return None
+
+
+def sample_has_images(sample) -> bool:
+    """样本是否含图片（message 内 image block 或 sample.images）."""
+    from mfschat.data.schema import Modality
+
+    if getattr(sample, "images", None):
+        return True
+    for m in getattr(sample, "messages", []) or []:
+        for b in getattr(m, "content", []) or []:
+            if getattr(b, "modality", None) == Modality.IMAGE:
+                return True
+    return False
+
+
 def maybe_apply_lora(model, cfg):
     """按 lora.finetuning_type 挂 adapter.
 
@@ -390,6 +453,27 @@ def maybe_muon_optimizers(model, train_cfg: dict) -> dict:
         f"矩阵参数 {len(opt.muon_params)} 个)"
     )
     return {"optimizers": (opt, None)}
+
+
+def make_reward_adapters(reward_names: list[str], reward_kwargs: dict) -> list:
+    """注册表 reward -> TRL reward 函数适配器（多维分数合成一维）.
+
+    给 grpo / rloo 等在线 RL stage 共用。
+    """
+    from mfschat.data.rewards import combine_scores, get_reward
+
+    adapters = []
+    for name in reward_names:
+        fn = get_reward(name)  # 未注册名直接抛 KeyError，明示可用名单
+        fn_kw = dict(reward_kwargs.get(name, {}) or {})
+
+        def _adapter(prompts, completions, _fn=fn, _kw=fn_kw, **kw):
+            dims = _fn(prompts, completions, **{**_kw, **kw})
+            return combine_scores(dims)
+
+        _adapter.__name__ = f"reward_{name}"
+        adapters.append(_adapter)
+    return adapters
 
 
 # ---------------------------------------------------------------- 训练参数

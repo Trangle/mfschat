@@ -22,6 +22,8 @@ cfg.extra 参数（-> 默认值）：
     train.report_to: none | tensorboard | wandb -> none
     train.optim: adamw_torch | muon -> adamw_torch
         （muon 时矩阵参数用 Muon 大 lr=muon_lr（默认 lr*100），其余走 AdamW）
+    多模态：样本含图片时自动走 VisionPipeline + processor + _mm_collator，
+        模型用 load_vlm 加载（model.auto_class 可指定 transformers 类名）。
     parallel.backend: deepspeed | none -> deepspeed
     parallel.zero_stage: 1 | 2 | 3 -> 2
     parallel.cpu_offload: bool -> False
@@ -32,12 +34,15 @@ from __future__ import annotations
 from ._common import (
     build_training_args,
     load_causal_lm,
+    load_processor,
     load_tokenizer,
+    load_vlm,
     maybe_apply_lora,
     maybe_muon_optimizers,
     msgs_to_dicts,
     pack_tokenized,
     read_records,
+    sample_has_images,
     samples_from_records,
     section,
     tokenize_sft_example,
@@ -65,6 +70,58 @@ def _tokenize_samples(samples, tokenizer, max_length: int) -> list[dict]:
     return out
 
 
+def _tokenize_mm_samples(samples, tokenizer, processor, max_length: int) -> list[dict]:
+    """多模态 SFT 编码：VisionPipeline（image 占位 + labels mask + 视觉特征）."""
+    from mfschat.data.pipelines.vision import VisionPipeline
+
+    pipe = VisionPipeline(tokenizer)
+    out = []
+    for s in samples:
+        try:
+            ex = pipe.process(s, tokenizer=tokenizer, processor=processor, max_length=max_length)
+        except Exception as e:  # noqa: BLE001 - 单样本失败跳过，不中断整批
+            print(f"[mfschat][sft] 多模态样本编码失败已跳过: {str(e)[:120]}")
+            continue
+        if ex and ex.get("input_ids"):
+            out.append(ex)
+    return out
+
+
+def _mm_collator(tokenizer):
+    """多模态 collator：pad 文本三件套 + 堆叠视觉特征."""
+    import torch
+
+    pad_id = tokenizer.pad_token_id if tokenizer.pad_token_id is not None else 0
+
+    def collate(features: list[dict]) -> dict:
+        batch: dict[str, object] = {}
+        for key in ("input_ids", "labels", "attention_mask"):
+            vals = [f[key] for f in features if key in f and f[key] is not None]
+            if not vals:
+                continue
+            max_len = max(len(v) for v in vals)
+            pad_val = -100 if key == "labels" else (0 if key == "attention_mask" else pad_id)
+            batch[key] = torch.tensor(
+                [list(v) + [pad_val] * (max_len - len(v)) for v in vals],
+                dtype=torch.long,
+            )
+        # 视觉特征：processor 返回 np 数组/list，逐样本堆叠
+        vis_keys = set()
+        for f in features:
+            vis_keys.update(
+                k for k in f if k not in ("input_ids", "labels", "attention_mask", "images")
+            )
+        for key in sorted(vis_keys):
+            vals = [f[key] for f in features if key in f]
+            try:
+                batch[key] = torch.stack([torch.as_tensor(v) for v in vals])
+            except Exception:  # noqa: BLE001 - 形状不一致时跳过该特征
+                pass
+        return batch
+
+    return collate
+
+
 @register_stage("sft")
 def run(cfg: StageConfig) -> None:
     from datasets import Dataset
@@ -80,22 +137,37 @@ def run(cfg: StageConfig) -> None:
         raise ValueError("无有效 SFT 样本")
 
     tokenizer = load_tokenizer(cfg.model_name_or_path, model_cfg)
-    examples = _tokenize_samples(samples, tokenizer, data_cfg.get("max_length", 4096))
+    max_length = data_cfg.get("max_length", 4096)
+    is_mm = any(sample_has_images(s) for s in samples)
+    processor = None
+    if is_mm:
+        processor = load_processor(cfg.model_name_or_path, model_cfg)
+        examples = _tokenize_mm_samples(samples, tokenizer, processor, max_length)
+        print(f"[mfschat][sft] 多模态模式：{len(samples)} 样本 -> {len(examples)} 编码")
+    else:
+        examples = _tokenize_samples(samples, tokenizer, max_length)
     if not examples:
         raise ValueError("tokenize 后无有效样本（可能全被截断/为空）")
-    if data_cfg.get("packing"):
-        examples = pack_tokenized(examples, data_cfg.get("max_length", 4096))
+    if data_cfg.get("packing") and not is_mm:
+        examples = pack_tokenized(examples, max_length)
     print(f"[mfschat][sft] 样本数: {len(samples)} -> tokenized: {len(examples)}")
 
-    model = load_causal_lm(cfg.model_name_or_path, model_cfg)
+    if is_mm:
+        model = load_vlm(cfg.model_name_or_path, model_cfg)
+    else:
+        model = load_causal_lm(cfg.model_name_or_path, model_cfg)
     model = maybe_apply_lora(model, cfg)
 
     args = build_training_args(cfg, train_cfg)
+    if is_mm:
+        collator = _mm_collator(tokenizer)
+    else:
+        collator = DataCollatorForLanguageModeling(tokenizer, mlm=False)
     trainer = Trainer(
         model=model,
         args=args,
         train_dataset=Dataset.from_list(examples),
-        data_collator=DataCollatorForLanguageModeling(tokenizer, mlm=False),
+        data_collator=collator,
         processing_class=tokenizer,
         **maybe_muon_optimizers(model, train_cfg),
     )

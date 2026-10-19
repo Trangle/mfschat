@@ -25,6 +25,33 @@ def _load_jsonl(path: str) -> list[dict[str, Any]]:
     return rows
 
 
+def _normalize(text: str) -> str:
+    import re
+
+    text = text.strip().lower()
+    text = re.sub(r"\s+", " ", text)
+    return text.strip(".,;:!?")
+
+
+def score_prediction(prediction: str, reference: str, mode: str = "contains") -> float:
+    """单条打分：exact / contains / normalized_exact，返回 0/1."""
+    pred, ref = prediction or "", reference or ""
+    if mode == "exact":
+        return 1.0 if pred.strip() == ref.strip() else 0.0
+    if mode == "normalized_exact":
+        return 1.0 if _normalize(pred) == _normalize(ref) else 0.0
+    # contains（默认）：reference 被包含在 prediction 中即算对
+    return 1.0 if _normalize(ref) and _normalize(ref) in _normalize(pred) else 0.0
+
+
+def summarize_eval(output_path: str) -> dict[str, Any]:
+    """读取 run_eval 产物，汇总准确率."""
+    rows = _load_jsonl(output_path)
+    scored = [r for r in rows if "score" in r]
+    acc = sum(r["score"] for r in scored) / len(scored) if scored else None
+    return {"n": len(rows), "n_scored": len(scored), "accuracy": acc}
+
+
 def run_eval(
     data_path: str,
     output_path: str,
@@ -34,6 +61,7 @@ def run_eval(
     max_new_tokens: int = 256,
     temperature: float = 0.0,
     limit: int | None = None,
+    score_mode: str = "contains",
     **engine_kwargs: Any,
 ) -> str:
     """本地问答集评测。engine 与 (model_path, backend) 二选一传入.
@@ -64,11 +92,19 @@ def run_eval(
                     row.get("prompt", ""), max_new_tokens=max_new_tokens, temperature=temperature
                 )
             row["prediction"] = pred
+            if row.get("reference") is not None:
+                row["score"] = score_prediction(pred, str(row["reference"]), score_mode)
             out.write(json.dumps(row, ensure_ascii=False) + "\n")
             if (i + 1) % 10 == 0:
                 print(f"[mfschat] eval {i + 1}/{len(rows)} ...")
     dt = time.time() - t0
+    summary = summarize_eval(output_path)
     print(f"[mfschat] eval done: {len(rows)} samples in {dt:.1f}s -> {output_path}")
+    if summary["accuracy"] is not None:
+        print(
+            f"[mfschat] eval accuracy ({score_mode}): "
+            f"{summary['accuracy']:.4f} ({summary['n_scored']}/{summary['n']} scored)"
+        )
     return output_path
 
 

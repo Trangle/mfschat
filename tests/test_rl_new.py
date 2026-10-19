@@ -102,3 +102,137 @@ def test_new_stages_registered():
     assert "opd" in stages.STAGE_REGISTRY
     assert "mopd" in stages.STAGE_REGISTRY
     assert "grpo" in stages.STAGE_REGISTRY
+
+
+def test_megatron_map_and_roundtrip():
+    from mfschat.train.parallel.megatron import (
+        convert_hf_to_megatron_ranks,
+        map_hf_key,
+        merge_megatron_ranks,
+    )
+
+    # 映射表抽查（llama 系）
+    assert map_hf_key("model.embed_tokens.weight") == (
+        "transformer.embedding.word_embeddings.weight",
+        "col",
+    )
+    assert map_hf_key("model.layers.3.self_attn.q_proj.weight") == ("__QKV__/3", "qkv")
+    assert map_hf_key("model.layers.3.mlp.gate_proj.weight") == (
+        "__GATE_UP__/3",
+        "gate_up",
+    )
+    assert map_hf_key("model.layers.3.mlp.down_proj.weight") == (
+        "transformer.layers.3.mlp.dense_4h_to_h.weight",
+        "row",
+    )
+    assert map_hf_key("lm_head.weight") == ("transformer.output_layer.weight", "col")
+    # qwen 别名
+    assert map_hf_key("model.layers.0.self_attn.k_proj.weight", "qwen2") == (
+        "__QKV__/0",
+        "qkv",
+    )
+    try:
+        map_hf_key("model.layers.0.self_attn.q_proj.weight", "gpt2")
+        raise AssertionError("未知 family 应抛错")
+    except ValueError:
+        pass
+
+    # 构造一个微型 MHA 模型做 roundtrip（tp=2）
+    torch.manual_seed(0)
+    H, IN, V, L = 32, 64, 128, 2  # hidden, inter, vocab, layers
+
+    def rnd(*shape):
+        return torch.randn(*shape)
+
+    hf = {
+        "model.embed_tokens.weight": rnd(V, H),
+        "model.norm.weight": rnd(H),
+        "lm_head.weight": rnd(V, H),
+    }
+    for i in range(L):
+        p = f"model.layers.{i}"
+        hf[f"{p}.input_layernorm.weight"] = rnd(H)
+        hf[f"{p}.post_attention_layernorm.weight"] = rnd(H)
+        hf[f"{p}.self_attn.q_proj.weight"] = rnd(H, H)
+        hf[f"{p}.self_attn.k_proj.weight"] = rnd(H, H)
+        hf[f"{p}.self_attn.v_proj.weight"] = rnd(H, H)
+        hf[f"{p}.self_attn.o_proj.weight"] = rnd(H, H)
+        hf[f"{p}.mlp.gate_proj.weight"] = rnd(IN, H)
+        hf[f"{p}.mlp.up_proj.weight"] = rnd(IN, H)
+        hf[f"{p}.mlp.down_proj.weight"] = rnd(H, IN)
+    ranks = convert_hf_to_megatron_ranks(hf, tp_size=2, family="llama")
+    assert len(ranks) == 2
+    # 分片形状检查
+    assert ranks[0]["transformer.embedding.word_embeddings.weight"].shape == (V // 2, H)
+    assert ranks[0]["transformer.layers.0.attention.query_key_value.weight"].shape == (
+        3 * H // 2,
+        H,
+    )
+    assert ranks[0]["transformer.layers.0.mlp.dense_h_to_4h.weight"].shape == (IN, H)
+    assert ranks[0]["transformer.layers.0.mlp.dense_4h_to_h.weight"].shape == (H, IN // 2)
+    assert ranks[0]["transformer.layers.0.input_layernorm.weight"].shape == (H,)
+    # roundtrip
+    back = merge_megatron_ranks(ranks, family="llama")
+    assert set(back) == set(hf), f"key 集合不一致: {set(hf) ^ set(back)}"
+    for k in hf:
+        assert torch.equal(back[k], hf[k]), f"roundtrip 不一致: {k}"
+
+
+def test_mm_collator_and_image_detect():
+    from mfschat.data.schema import ContentBlock, Message, Modality, Sample
+    from mfschat.train.stages._common import sample_has_images
+    from mfschat.train.stages.sft import _mm_collator
+
+    class FakeTok:
+        pad_token_id = 0
+
+    s_plain = Sample(messages=[Message(role="user", content=[ContentBlock(Modality.TEXT, "hi")])])
+    s_img = Sample(
+        messages=[
+            Message(
+                role="user",
+                content=[
+                    ContentBlock(Modality.TEXT, "看图"),
+                    ContentBlock(Modality.IMAGE, "http://x/y.png"),
+                ],
+            )
+        ]
+    )
+    assert not sample_has_images(s_plain)
+    assert sample_has_images(s_img)
+
+    collate = _mm_collator(FakeTok())
+    feats = [
+        {"input_ids": [1, 2, 3], "labels": [1, 2, 3], "attention_mask": [1, 1, 1]},
+        {"input_ids": [4, 5], "labels": [4, 5], "attention_mask": [1, 1]},
+    ]
+    batch = collate(feats)
+    assert batch["input_ids"].shape == (2, 3)
+    assert batch["labels"][1].tolist() == [4, 5, -100]
+    assert batch["attention_mask"][1].tolist() == [1, 1, 0]
+
+
+def test_eval_scoring(tmp_path):
+    import json
+
+    from mfschat.eval.runner import run_eval, score_prediction, summarize_eval
+
+    assert score_prediction("答案是 2。", "2") == 1.0
+    assert score_prediction("答案是 3。", "2") == 0.0
+    assert score_prediction("  Paris ", "paris", mode="normalized_exact") == 1.0
+    assert score_prediction("a", "b", mode="exact") == 0.0
+
+    data = tmp_path / "q.jsonl"
+    data.write_text(
+        json.dumps({"prompt": "1+1=?", "reference": "gen:1+1=?"}, ensure_ascii=False) + "\n",
+        encoding="utf-8",
+    )
+    out = str(tmp_path / "r.jsonl")
+
+    class FakeEngine:
+        def generate(self, prompt, **kw):
+            return f"gen:{prompt}"
+
+    rp = run_eval(str(data), out, engine=FakeEngine())
+    s = summarize_eval(rp)
+    assert s["n"] == 1 and s["n_scored"] == 1 and s["accuracy"] == 1.0

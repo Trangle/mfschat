@@ -203,7 +203,7 @@ def launch_ui(
 
     # ---------------- eval tab ----------------
     def on_eval(model_path, backend, data_path, output_path, limit):
-        from ..eval.runner import run_eval
+        from ..eval.runner import run_eval, summarize_eval
 
         try:
             out = run_eval(
@@ -213,7 +213,12 @@ def launch_ui(
                 backend=backend,
                 limit=int(limit),
             )
-            return f"✅ 评测完成：{out}"
+            s = summarize_eval(out)
+            if s["accuracy"] is not None:
+                acc = f"，准确率 {s['accuracy']:.2%}（{s['n_scored']}/{s['n']}）"
+            else:
+                acc = ""
+            return f"✅ 评测完成：{out}{acc}"
         except Exception as e:
             return f"❌ 评测失败：{e}"
 
@@ -227,11 +232,15 @@ def launch_ui(
             return f"❌ lm-eval 失败：{e}"
 
     with gr.Blocks(title="mfschat 训练平台") as demo:
-        gr.Markdown("# mfschat 训练平台\nSFT / LoRA / DPO / GRPO 训练 · 推理演示 · 导出 · 评测")
+        gr.Markdown(
+            "# mfschat 训练平台\nSFT / DPO / GRPO / RLOO / OPD / MOPD 训练 · 推理 · 导出 · 评测"
+        )
 
         with gr.Tab("train 训练"):
             stage = gr.Dropdown(
-                ["sft", "lora", "dpo", "grpo", "rm", "pt", "kto"], value="lora", label="stage"
+                ["sft", "lora", "dpo", "grpo", "rloo", "kto", "opd", "mopd", "rm", "pt"],
+                value="lora",
+                label="stage",
             )
             model_name_or_path = gr.Textbox(
                 label="model_name_or_path", placeholder="Qwen/Qwen2.5-7B-Instruct 或本地路径"

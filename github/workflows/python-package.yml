@@ -1,0 +1,32 @@
+name: Python package
+
+on: [push, pull_request]
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.12", "3.13", "3.14"]
+
+    steps:
+    - uses: actions/checkout@v4
+    - name: Set up Python ${{ matrix.python-version }}
+      uses: actions/setup-python@v5
+      with:
+        python-version: ${{ matrix.python-version }}
+    - name: Install package (no heavy deps)
+      # torch/deepspeed/vllm 等重依赖不在 CI 装（deepspeed 无 wheel）；
+      # torch 相关的单测用 pytest.importorskip 自动跳过
+      run: |
+        python -m pip install --upgrade pip
+        python -m pip install -e . --no-deps
+        python -m pip install pytest numpy pillow pyyaml pydantic jinja2 ruff
+    - name: Run tests
+      run: |
+        python -m pytest tests/ -q
+    - name: Lint
+      run: |
+        ruff check src/ tests/
+        ruff format --check src/ tests/

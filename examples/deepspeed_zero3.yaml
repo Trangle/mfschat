@@ -60,8 +60,7 @@ zero_optimization:
   #   device: cpu
   #   pin_memory: true
 
-  # ---- ZeRO++（多机时降跨机通信，仅 stage=3） ----
-  # zero_hierarchical_allgather: true
+  # ---- ZeRO++（多机时降跨机通信，仅 stage=3；deepspeed 0.19 实测 key） ----
   # zero_quantized_weights: true
   # zero_quantized_gradients: true
 

@@ -1,0 +1,161 @@
+# GPU 运行手册（runbook）
+
+本机无 GPU，所有命令在 GPU 机器上执行。代码侧接口已对真实包验过：
+vLLM 0.30 / DeepSpeed 0.19.7 / Megatron-LM(main) / unsloth(2026.10) /
+autoawq 0.2.9 / gptqmodel 7.6.0 / lighteval 0.13。
+
+## 0. 环境
+
+```bash
+pip install 'mfschat[train]'          # torch/transformers/trl/peft/accelerate/deepspeed
+pip install 'mfschat[vllm]'           # 推理加速
+pip install 'mfschat[unsloth]'        # LoRA 2x 加速（需 GPU）
+pip install 'mfschat[lighteval]'      # 标准评测
+nvidia-smi  # 确认 CUDA 可见
+```
+
+## 1. vLLM 本地部署
+
+```bash
+# 单卡
+mfschat serve -m Qwen/Qwen2.5-7B-Instruct --backend vllm
+# 多卡张量并行
+mfschat serve -m Qwen/Qwen2.5-7B-Instruct --backend vllm --tp 4
+# OpenAI 兼容 API（默认 :8000）：/v1/chat/completions /v1/completions
+```
+
+Python 内调用：
+
+```python
+from mfschat.serve.engines import get_engine
+eng = get_engine("vllm", "Qwen/Qwen2.5-7B-Instruct", tensor_parallel_size=4)
+print(eng.chat([{"role": "user", "content": "你好"}]))
+```
+
+## 2. DeepSpeed ZeRO 训练
+
+`parallel.backend=deepspeed`（默认）。ds config 由代码生成，
+`examples/deepspeed_zero3.yaml` 是等价手写模板（建议用代码生成）。
+
+```yaml
+# examples/sft_lora.yaml 片段
+parallel:
+  backend: deepspeed
+  zero_stage: 2          # 1/2/3；3=全分片，配 cpu_offload 可训 70B 级 LoRA
+  cpu_offload: false
+  zeropp: false          # 多机时开（仅 stage=3）
+train:
+  resume: auto           # 断点续训：auto=最新 checkpoint-*
+```
+
+启动：
+
+```bash
+# 单机 8 卡
+torchrun --nproc_per_node=8 -m mfschat.cli train --config examples/sft_lora.yaml
+# 或 deepspeed 命令行
+deepspeed --num_gpus=8 -m mfschat.cli train --config examples/sft_lora.yaml
+```
+
+多机：在各节点配好 `hostfile`，`deepspeed --hostfile hostfile ...`。
+ZeRO++（降跨机通信）：`parallel.zeropp: true`（仅 stage=3）。
+
+## 3. FSDP2
+
+```yaml
+parallel:
+  backend: fsdp2
+  zero_stage: 3              # 3=full_shard / 2=shard_grad_op / 1=no_shard
+  cpu_offload: false
+  transformer_layer_cls: LlamaDecoderLayer  # 可选；不填用 size-based wrap
+```
+
+```bash
+torchrun --nproc_per_node=8 -m mfschat.cli train --config <yaml>
+```
+
+## 4. Ulysses 序列并行（长上下文）
+
+```yaml
+parallel:
+  backend: deepspeed
+  zero_stage: 2
+  ulysses_sp_size: 4   # 需整除 attention head 数与 GPU 总数
+```
+
+`build_training_args` 自动往 ds config 写 `sequence_parallel_size`，
+`load_causal_lm` 在模型加载前调 `register_ulysses_attention`。
+与 ZeRO-2/3 可叠加。
+
+## 5. Megatron-LM（4D/5D）
+
+```yaml
+parallel:
+  backend: megatron
+  tp_size: 4
+  pp_size: 2
+  cp_size: 1   # >1 时 --context-parallel-size（5D）
+```
+
+`megatron_extra_args()` 生成 `--tensor-model-parallel-size/--pipeline-model-parallel-size/
+--sequence-parallel/--context-parallel-size`（对 Megatron-LM main 分支实测 flag 名）。
+
+权重转换（HF ⇄ Megatron TP 分片，不依赖 megatron-lm 本体）：
+
+```python
+from mfschat.train.args import ParallelArgs
+from mfschat.train.parallel.megatron import hf_to_megatron, megatron_to_hf
+
+par = ParallelArgs(backend="megatron", tp_size=4)
+hf_to_megatron("path/to/hf_ckpt", "path/to/mg_ckpt", par, model_family="llama")
+megatron_to_hf("path/to/mg_ckpt", "path/to/hf_out", par, model_family="llama")
+```
+
+支持 llama/qwen2/qwen3 系（MHA 往返已做单元测试；GQA 逆向待补）。
+megatron-lm 本体需手动 git 安装（不在 PyPI）：`pip install 'mfschat[megatron]'`
+见 pyproject 注释。
+
+## 6. unsloth 加速 LoRA
+
+```yaml
+lora:
+  finetuning_type: lora
+  use_unsloth: true     # Triton kernel 约 2x；需 GPU
+  lora_rank: 16
+```
+
+等价 Python：`mfschat.train.lora.load_unsloth_model(model_args, lora_args)`。
+接口对 unsloth 2026.10 实测（`FastLanguageModel.from_pretrained/get_peft_model`）。
+
+## 7. GRPO / RLOO（vLLM 加速采样）
+
+```yaml
+rl:
+  use_vllm: true
+  vllm_mode: colocate            # colocate / server
+  vllm_gpu_memory_utilization: 0.3
+  vllm_tensor_parallel_size: 1
+```
+
+`rl.loss_type`：grpo / dapo / dr_grpo / gspo / cispo / sapo / luspo / vespo
+（TRL 1.15 实测支持列表；TRL 已移除 PPO，mfschat 不再提供 PPO stage）。
+
+## 8. 评测与飞轮
+
+```bash
+mfschat evaluate -m outputs/sft-lora -d data/qa.jsonl -o outputs/eval.jsonl
+mfschat data flywheel --eval outputs/eval.jsonl --output data/badcase.jsonl --threshold 1.0
+```
+
+## 9. 导出
+
+```bash
+mfschat export merge-lora --base <base> --adapter <lora> --output <dir>
+mfschat export quant --method awq -m <dir> -o <awq_dir>     # autoawq
+mfschat export quant --method gptq -m <dir> -o <gptq_dir>   # gptqmodel
+mfschat export quant --method bnb-4bit -m <dir> -o <bnb_dir>
+mfschat export gguf -m <dir> -o model.gguf --quant q8_0
+```
+
+AWQ/GPTQ 接口对 autoawq 0.2.9 / gptqmodel 7.6.0 实测修正过
+（quantize 第一个参数是 tokenizer；gptqmodel 用 calibration= 而非 dataset=）。

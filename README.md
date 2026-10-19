@@ -13,8 +13,11 @@ uv sync
 # SFT + LoRA
 mfschat train --config examples/sft_lora.yaml
 
-# GRPO
+# GRPO / RLOO / OPD / MOPD
 mfschat train --config examples/grpo.yaml
+
+# ORPO / SimPO（单模型偏好优化，无需 ref 模型）
+mfschat train --config examples/orpo.yaml
 
 # 部署（OpenAI 兼容 API）
 mfschat serve -m Qwen/Qwen2.5-7B-Instruct --backend vllm --port 8000
@@ -22,19 +25,23 @@ mfschat serve -m Qwen/Qwen2.5-7B-Instruct --backend vllm --port 8000
 # 训练页面
 mfschat webui
 
-# 数据检查
+# 数据检查 / 飞轮回流
 mfschat data inspect data/train.jsonl
+mfschat data flywheel --eval outputs/eval.jsonl --output data/badcase.jsonl
 ```
 
 ## 能力
 
-- **训练**：PT / SFT / LoRA（+unsloth 加速）/ QLoRA / DPO / KTO / RM / GRPO（TRL，DAPO 在线过滤）
-- **数据四层**：格式组织 → 多模态管道（text/vision/audio/video）→ 样本管理 → reward 计算层
+- **训练**：PT / SFT / LoRA（+unsloth 加速）/ QLoRA / DPO（15 种 loss 组合）/ ORPO / SimPO /
+  KTO / RM / GRPO（GSPO/DAPO/vLLM 采样）/ RLOO / OPD / MOPD（多老师蒸馏）/ Muon 优化器
+- **数据四层**：格式组织 → 多模态管道（text/vision/audio/video）→ 样本管理（含飞轮回流）→ reward 计算层
 - **并行**：DeepSpeed ZeRO-1/2/3（+offload/ZeRO++）、FSDP2、Ulysses 序列并行、Megatron 桥接（4D/5D）
-- **部署**：hf / vllm / sglang 引擎门面，OpenAI 兼容 API，GGUF 导出
+- **部署**：hf / vllm / sglang 引擎门面，OpenAI 兼容 API，GGUF / AWQ / GPTQ / bnb-4bit 导出
+- **评测**：本地问答集打分、lm-eval、LightEval；eval 结果进 Gradio
 - **页面**：Gradio 训练/评测/推理/导出四 tab
+- **容错**：`train.resume: auto` 断点续训
 
-详见 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)。
+详见 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) 与 [docs/runbook_gpu.md](docs/runbook_gpu.md)。
 
 ## 可选依赖
 
@@ -47,3 +54,4 @@ mfschat data inspect data/train.jsonl
 | `mfschat[unsloth]` | 单卡 LoRA/GRPO 加速（需 NVIDIA GPU） |
 | `mfschat[megatron]` | Megatron-LM 4D/5D 并行 |
 | `mfschat[eval]` | lm-eval 评测 |
+| `mfschat[lighteval]` | LightEval 评测 |

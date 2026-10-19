@@ -1,0 +1,410 @@
+"""训练基础设施测试：纯 Python 可跑，无 torch/GPU 依赖。
+
+torch 未安装时，chunk_ce 的数值测试自动跳过（注明原因）；
+其余测试（args / ds_config / fsdp / megatron / ulysses / runner）
+均在裸 Python 下可跑。
+
+运行：python3 tests/test_train_infra.py
+"""
+
+from __future__ import annotations
+
+import os
+import sys
+import tempfile
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
+
+from mfschat.train.args import (
+    DataArgs,
+    LoraArgs,
+    ModelArgs,
+    ParallelArgs,
+    RLArgs,
+    TrainArgs,
+)
+from mfschat.train.chunk_ce import chunked_cross_entropy
+from mfschat.train.lora import _normalize_ftype, resolve_target_modules
+from mfschat.train.parallel import (
+    build_ds_config,
+    build_fsdp_config,
+    enable_deepspeed_ulysses,
+    megatron_extra_args,
+)
+from mfschat.train.parallel.megatron import hf_to_megatron
+from mfschat.train.runner import (
+    apply_overrides,
+    build_config_from_cli,
+    build_stage_config,
+    load_yaml_config,
+)
+
+try:
+    import torch
+
+    HAS_TORCH = True
+except ImportError:
+    HAS_TORCH = False
+
+try:
+    import yaml  # noqa: F401
+
+    HAS_YAML = True
+except ImportError:
+    HAS_YAML = False
+
+PASS, FAIL, SKIP = 0, 0, 0
+
+
+def check(name, fn):
+    global PASS, FAIL, SKIP
+    try:
+        r = fn()
+    except AssertionError as e:
+        FAIL += 1
+        print(f"FAIL {name}: {e}")
+    except Exception as e:  # noqa: BLE001
+        FAIL += 1
+        print(f"ERROR {name}: {type(e).__name__}: {e}")
+    else:
+        if r == "skip":
+            SKIP += 1
+            print(f"SKIP {name}")
+        else:
+            PASS += 1
+            print(f"ok   {name}")
+
+
+# ---------- args ----------
+
+
+def t_args_defaults():
+    m = ModelArgs()
+    assert m.dtype == "bfloat16" and m.attn_implementation == "auto"
+    d = DataArgs()
+    assert d.max_length == 4096 and d.packing is False
+    lo = LoraArgs()
+    assert lo.finetuning_type == "lora" and lo.lora_rank == 8 and lo.lora_alpha == 16
+    t = TrainArgs()
+    assert t.lr == 2e-4 and t.grad_accum == 8 and t.output_dir == "outputs"
+    r = RLArgs()
+    assert r.num_generations == 8 and r.advantage_estimator == "grpo"
+    p = ParallelArgs()
+    assert p.backend == "deepspeed" and p.zero_stage == 2 and p.ulysses_sp_size == 1
+
+
+def t_args_from_dict():
+    m = ModelArgs.from_dict({"model_name_or_path": "Qwen/Qwen2.5-7B", "dtype": "float16"})
+    assert m.model_name_or_path == "Qwen/Qwen2.5-7B" and m.dtype == "float16"
+    assert m.trust_remote_code is False  # 默认值保留
+    lo = LoraArgs.from_dict({"finetuning_type": "qlora", "lora_target": "all"})
+    assert lo.finetuning_type == "qlora" and lo.lora_target == "all"
+    r = RLArgs.from_dict({"reward_names": ["acc", "fmt"], "reward_weights": [1.0, 0.5]})
+    assert r.reward_names == ["acc", "fmt"]
+
+
+def t_args_unknown_key():
+    try:
+        TrainArgs.from_dict({"lr": 1e-4, "no_such_key": 1})
+    except ValueError as e:
+        assert "no_such_key" in str(e)
+    else:
+        raise AssertionError("未知键应抛 ValueError")
+
+
+# ---------- deepspeed ----------
+
+
+def t_ds_zero3_cpu_offload_zeropp():
+    par = ParallelArgs(backend="deepspeed", zero_stage=3, cpu_offload=True, zeropp=True)
+    tr = TrainArgs(lr=1e-4, batch_size=2, grad_accum=4)
+    cfg = build_ds_config(par, tr, dtype="bfloat16", total_steps=1000)
+    z = cfg["zero_optimization"]
+    assert z["stage"] == 3
+    assert z["offload_optimizer"]["device"] == "cpu"
+    assert z["offload_param"]["device"] == "cpu"
+    assert z["zero_hierarchical_allgather"] is True
+    assert z["zero_quantized_weights"] is True
+    assert z["zero_quantized_gradients"] is True
+    assert cfg["bf16"]["enabled"] is True
+    assert cfg["train_micro_batch_size_per_gpu"] == 2
+    assert cfg["gradient_accumulation_steps"] == 4
+    s = cfg["scheduler"]["params"]
+    assert s["warmup_num_steps"] == 30 and s["total_num_steps"] == 1000  # 1000*0.03
+
+
+def t_ds_zero2_nvme_no_scheduler():
+    par = ParallelArgs(zero_stage=2, nvme_offload=True)
+    cfg = build_ds_config(par, TrainArgs(), dtype="float16")
+    z = cfg["zero_optimization"]
+    assert z["offload_optimizer"]["device"] == "nvme"
+    assert "offload_param" not in z  # 仅 stage3 有
+    assert "scheduler" not in cfg  # 未给 total_steps 则不带 scheduler
+    assert cfg["fp16"]["enabled"] is True
+
+
+def t_ds_bad_stage():
+    try:
+        build_ds_config(ParallelArgs(zero_stage=5), TrainArgs())
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("zero_stage=5 应抛 ValueError")
+
+
+def t_ds_both_offload():
+    try:
+        build_ds_config(
+            ParallelArgs(zero_stage=3, cpu_offload=True, nvme_offload=True), TrainArgs()
+        )
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("双 offload 应抛 ValueError")
+
+
+# ---------- fsdp2 ----------
+
+
+def t_fsdp2_mapping():
+    mode, cfg = build_fsdp_config(
+        ParallelArgs(backend="fsdp2", zero_stage=3),
+        TrainArgs(),
+        transformer_layer_cls="LlamaDecoderLayer",
+    )
+    assert mode == "full_shard"
+    assert cfg["fsdp_version"] == 2
+    assert cfg["fsdp_transformer_layer_cls_to_wrap"] == "LlamaDecoderLayer"
+    mode2, _ = build_fsdp_config(ParallelArgs(backend="fsdp2", zero_stage=2), TrainArgs())
+    assert mode2 == "shard_grad_op"
+    mode1, cfg1 = build_fsdp_config(
+        ParallelArgs(backend="fsdp2", zero_stage=1, cpu_offload=True), TrainArgs()
+    )
+    assert mode1 == "no_shard" and cfg1["fsdp_offload_params"] is True
+
+
+# ---------- ulysses ----------
+
+
+def t_ulysses_no_deepspeed():
+    # 本机无 deepspeed，应得清晰 ImportError 而非其他错
+    try:
+        enable_deepspeed_ulysses({}, 2)
+    except ImportError as e:
+        assert "deepspeed" in str(e).lower()
+    else:
+        raise AssertionError("无 deepspeed 时应抛 ImportError")
+
+
+def t_ulysses_bad_sp():
+    try:
+        enable_deepspeed_ulysses({}, 1)
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("sp_size=1 应抛 ValueError")
+
+
+# ---------- megatron ----------
+
+
+def t_megatron_passthrough():
+    par = ParallelArgs(backend="megatron", tp_size=4, pp_size=2, ulysses_sp_size=2)
+    args = megatron_extra_args(par)
+    assert args == [
+        "--tensor-model-parallel-size",
+        "4",
+        "--pipeline-model-parallel-size",
+        "2",
+        "--sequence-parallel",
+    ], args
+    par2 = ParallelArgs(backend="megatron", tp_size=8, pp_size=1)
+    assert megatron_extra_args(par2) == [
+        "--tensor-model-parallel-size",
+        "8",
+        "--pipeline-model-parallel-size",
+        "1",
+    ]
+    try:
+        megatron_extra_args(ParallelArgs(backend="deepspeed"))
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("backend 非 megatron 应抛 ValueError")
+
+
+def t_megatron_missing_pkg():
+    try:
+        hf_to_megatron("/tmp/a", "/tmp/b", ParallelArgs(backend="megatron"))
+    except ImportError as e:
+        assert "megatron-lm" in str(e)
+    else:
+        raise AssertionError("无 megatron-lm 时应抛 ImportError（清晰指引）")
+
+
+# ---------- lora ----------
+
+
+def t_lora_ftype_normalize():
+    assert _normalize_ftype("rsLoRA") == "rslora"
+    assert _normalize_ftype("QLoRA") == "qlora"
+    try:
+        _normalize_ftype("nope")
+    except ValueError as e:
+        assert "finetuning_type" in str(e)
+    else:
+        raise AssertionError("未知类型应抛 ValueError")
+
+
+def t_lora_target_default_and_list():
+    assert resolve_target_modules(None, LoraArgs(lora_target="default")) == [
+        "q_proj",
+        "k_proj",
+        "v_proj",
+        "o_proj",
+    ]
+    assert resolve_target_modules(None, LoraArgs(lora_target="q_proj, v_proj")) == [
+        "q_proj",
+        "v_proj",
+    ]
+
+
+# ---------- chunk_ce ----------
+
+
+def t_chunk_ce_no_torch():
+    if HAS_TORCH:
+        return "skip"
+    try:
+        chunked_cross_entropy(lambda s, e: None, None)
+    except ImportError as e:
+        assert "torch" in str(e).lower()
+    else:
+        raise AssertionError("无 torch 时应抛 ImportError")
+
+
+def t_chunk_ce_numeric():
+    # 本机未装 torch 时跳过，并注明原因
+    if not HAS_TORCH:
+        print("     （注：本机无 torch，数值正确性测试跳过；需 GPU/CPU torch 环境实测）")
+        return "skip"
+    import torch.nn.functional as F
+
+    torch.manual_seed(0)
+    T, V = 130, 64  # 故意用非整除 chunk 的长度
+    logits_full = torch.randn(T, V)
+    labels = torch.randint(0, V, (T,))
+    labels[::17] = -100
+    ref = F.cross_entropy(logits_full, labels, ignore_index=-100)
+    got = chunked_cross_entropy(lambda s, e: logits_full[s:e], labels, chunk_size=32)
+    assert torch.allclose(got, ref, atol=1e-5), f"{got} vs {ref}"
+    # 全忽略 -> 0
+    z = chunked_cross_entropy(lambda s, e: logits_full[s:e], torch.full((T,), -100), chunk_size=32)
+    assert float(z) == 0.0
+
+
+# ---------- runner ----------
+
+
+def t_cli_parse():
+    path, ov = build_config_from_cli(
+        [
+            "--config",
+            "examples/train_sft.yaml",
+            "--set",
+            "train.lr=1e-4",
+            "--set",
+            "lora.use_unsloth=true",
+            "--set",
+            "train.epochs=2.5",
+        ]
+    )
+    assert path == "examples/train_sft.yaml"
+    assert ov == {"train.lr": 1e-4, "lora.use_unsloth": True, "train.epochs": 2.5}
+
+
+def t_apply_overrides():
+    cfg = {"train": {"lr": 2e-4}, "lora": {}}
+    apply_overrides(cfg, {"train.lr": 1e-4, "lora.lora_rank": 16})
+    assert cfg["train"]["lr"] == 1e-4 and cfg["lora"]["lora_rank"] == 16
+
+
+def t_build_stage_config():
+    cfg = {
+        "stage": "grpo",
+        "model": {"model_name_or_path": "Qwen/Qwen2.5-7B"},
+        "data": {"data_files": ["a.jsonl"], "format": "grpo"},
+        "train": {"output_dir": "outputs/grpo"},
+        "rl": {"num_generations": 16, "reward_names": ["acc"]},
+        "parallel": {"backend": "deepspeed", "zero_stage": 3},
+    }
+    sc = build_stage_config(cfg)
+    assert sc.stage == "grpo"
+    assert sc.model_name_or_path == "Qwen/Qwen2.5-7B"
+    assert sc.data_files == ["a.jsonl"]
+    assert sc.output_dir == "outputs/grpo"
+    assert sc.extra["rl"].num_generations == 16
+    assert sc.extra["parallel"].zero_stage == 3
+    assert sc.extra["lora"].finetuning_type == "lora"  # 缺省段走默认值
+
+
+def t_load_yaml_missing():
+    try:
+        load_yaml_config("/tmp/no_such_mfschat.yaml")
+    except ValueError as e:
+        assert "不存在" in str(e)
+    else:
+        raise AssertionError("缺失文件应抛 ValueError")
+
+
+def t_load_yaml_roundtrip():
+    if not HAS_YAML:
+        print("     （注：本机无 pyyaml，yaml 读写测试跳过）")
+        return "skip"
+    import yaml
+
+    cfg = {"stage": "sft", "model": {"model_name_or_path": "m"}, "train": {"lr": 1e-4}}
+    with tempfile.NamedTemporaryFile("w", suffix=".yaml", delete=False) as f:
+        yaml.safe_dump(cfg, f)
+        path = f.name
+    try:
+        sc = build_stage_config(load_yaml_config(path))
+        assert sc.stage == "sft" and sc.extra["train"].lr == 1e-4
+    finally:
+        os.unlink(path)
+
+
+TESTS = [
+    ("args 默认值", t_args_defaults),
+    ("args from_dict", t_args_from_dict),
+    ("args 未知键报错", t_args_unknown_key),
+    ("ds zero3+cpu_offload+zeropp", t_ds_zero3_cpu_offload_zeropp),
+    ("ds zero2+nvme 无 scheduler", t_ds_zero2_nvme_no_scheduler),
+    ("ds 非法 stage", t_ds_bad_stage),
+    ("ds 双 offload 互斥", t_ds_both_offload),
+    ("fsdp2 映射", t_fsdp2_mapping),
+    ("ulysses 缺 deepspeed 提示", t_ulysses_no_deepspeed),
+    ("ulysses 非法 sp_size", t_ulysses_bad_sp),
+    ("megatron 参数直通", t_megatron_passthrough),
+    ("megatron 缺包提示", t_megatron_missing_pkg),
+    ("lora 类型归一化", t_lora_ftype_normalize),
+    ("lora target 解析", t_lora_target_default_and_list),
+    ("chunk_ce 无 torch 提示", t_chunk_ce_no_torch),
+    ("chunk_ce 数值正确性", t_chunk_ce_numeric),
+    ("runner CLI 解析", t_cli_parse),
+    ("runner apply_overrides", t_apply_overrides),
+    ("runner build_stage_config", t_build_stage_config),
+    ("runner 缺失 yaml 报错", t_load_yaml_missing),
+    ("runner yaml 回环", t_load_yaml_roundtrip),
+]
+
+
+def main() -> int:
+    for name, fn in TESTS:
+        check(name, fn)
+    print(f"\n{PASS} passed, {FAIL} failed, {SKIP} skipped")
+    return 1 if FAIL else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

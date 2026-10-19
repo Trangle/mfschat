@@ -1,0 +1,37 @@
+# GRPO 强化学习示例（TRL GRPOTrainer + DeepSpeed）
+# 用法：mfschat train --config examples/grpo.yaml
+stage: grpo
+
+model:
+  model_name_or_path: Qwen/Qwen2.5-7B-Instruct
+  dtype: bfloat16
+
+data:
+  data_files: ["data/math_prompts.jsonl"]
+  format: openai_messages
+  max_length: 2048
+
+rl:
+  num_generations: 8          # 每 prompt 采样组大小
+  max_completion_length: 512
+  advantage_estimator: grpo   # grpo/reinforce_plus_plus/remax/rloo
+  online_filtering: true      # DAPO 组过滤：全对/全错组丢弃，防坍缩
+  kl_coef: 0.02
+  reward_names:               # 走 mfschat.data.rewards.REWARD_REGISTRY
+    - math_accuracy
+    - format_reward
+  reward_weights:
+    math_accuracy: 1.0
+    format_reward: 0.2
+
+train:
+  lr: 1.0e-6
+  epochs: 1
+  batch_size: 4
+  grad_accum: 4
+  output_dir: outputs/grpo
+
+parallel:
+  backend: deepspeed
+  zero_stage: 3               # GRPO 建议 ZeRO-3（policy+ref 双模型）
+  cpu_offload: true

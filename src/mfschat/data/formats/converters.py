@@ -1,0 +1,191 @@
+"""各格式 -> list[Sample] 的转换函数（注册到 FORMAT_REGISTRY）.
+
+支持格式:
+- sharegpt:      {"conversations": [{"from": "human"/"gpt"/"system", "value": str | [parts]}]}
+                 parts: {"type": "text", "text": ...} /
+                 {"type": "image_url", "image_url": {"url": ...}}
+- alpaca:        {"instruction", "input", "output", ["system"]}
+- openai_messages: {"messages": [{"role", "content": str | [parts]}]}
+- dpo_pairwise:  {"prompt"/"messages", "chosen", "rejected"}（chosen/rejected 为消息列表或纯文本）
+- pretrain_text: 纯字符串 或 {"text": ...} -> prompt/completion 样本
+
+所有转换失败抛 ValueError，消息带行号（row_no 由 load_file 传入）。
+"""
+
+from __future__ import annotations
+
+from typing import Any
+
+from mfschat.data.formats.registry import register_format
+from mfschat.data.schema import ContentBlock, Message, Modality, Role, Sample
+
+# ---- sharegpt 的 from -> Role 映射（沿用 FastChat 旧 dataloader 约定） ----
+_SHAREGPT_ROLE = {
+    "human": Role.USER,
+    "gpt": Role.ASSISTANT,
+    "system": Role.SYSTEM,
+    "user": Role.USER,
+    "assistant": Role.ASSISTANT,
+}
+
+
+def _err(row_no: int | None, msg: str) -> ValueError:
+    tag = f"[row {row_no}] " if row_no is not None else ""
+    return ValueError(f"{tag}{msg}")
+
+
+def _block_from_part(part: Any, row_no: int | None) -> ContentBlock:
+    """解析 content part（sharegpt / openai 风格）为 ContentBlock."""
+    if isinstance(part, str):
+        return ContentBlock(Modality.TEXT, part)
+    if not isinstance(part, dict):
+        raise _err(row_no, f"bad content part: {part!r}")
+    ptype = part.get("type", "text")
+    if ptype == "text":
+        return ContentBlock(Modality.TEXT, part.get("text", ""))
+    if ptype in ("image_url", "image"):
+        url = (
+            part.get("image_url", {}).get("url")
+            if isinstance(part.get("image_url"), dict)
+            else part.get("image_url")
+        )
+        url = url or part.get("url") or part.get("image")
+        return ContentBlock(Modality.IMAGE, url, mime=part.get("mime"))
+    if ptype in ("input_audio", "audio"):
+        return ContentBlock(
+            Modality.AUDIO, part.get("input_audio", {}).get("data") or part.get("url")
+        )
+    if ptype in ("video_url", "video"):
+        return ContentBlock(Modality.VIDEO, part.get("video_url") or part.get("url"))
+    raise _err(row_no, f"unknown content part type: {ptype!r}")
+
+
+def _message_from_dict(d: Any, row_no: int | None) -> Message:
+    """解析 {"role", "content"} 字典为 Message（openai_messages 风格）."""
+    if not isinstance(d, dict):
+        raise _err(row_no, f"message must be dict, got {d!r}")
+    try:
+        role = Role(d.get("role", "user"))
+    except ValueError:
+        raise _err(row_no, f"unknown role: {d.get('role')!r}") from None
+    content = d.get("content", "")
+    if isinstance(content, str):
+        blocks = [ContentBlock(Modality.TEXT, content)]
+    elif isinstance(content, list):
+        blocks = [_block_from_part(p, row_no) for p in content]
+    elif content is None:
+        blocks = []
+    else:
+        raise _err(row_no, f"bad message content: {content!r}")
+    return Message(role=role, content=blocks)
+
+
+def _message_from_sharegpt_turn(turn: Any, row_no: int | None) -> Message:
+    """解析 sharegpt 的 {"from", "value"} 为 Message."""
+    if not isinstance(turn, dict):
+        raise _err(row_no, f"conversation turn must be dict, got {turn!r}")
+    frm = turn.get("from", "")
+    role = _SHAREGPT_ROLE.get(str(frm).lower())
+    if role is None:
+        raise _err(row_no, f"unknown turn 'from': {frm!r}")
+    value = turn.get("value", "")
+    if isinstance(value, str):
+        blocks = [ContentBlock(Modality.TEXT, value)]
+    elif isinstance(value, list):
+        blocks = [_block_from_part(p, row_no) for p in value]
+    else:
+        raise _err(row_no, f"bad turn value: {value!r}")
+    return Message(role=role, content=blocks)
+
+
+# ---------------------------------------------------------------- sharegpt
+@register_format("sharegpt")
+def sharegpt_to_samples(obj: Any, *, row_no: int | None = None) -> list[Sample]:
+    if not isinstance(obj, dict) or "conversations" not in obj:
+        raise _err(row_no, "sharegpt needs {'conversations': [...]}")
+    convs = obj["conversations"]
+    if not isinstance(convs, list) or not convs:
+        raise _err(row_no, "sharegpt 'conversations' must be a non-empty list")
+    messages = [_message_from_sharegpt_turn(t, row_no) for t in convs]
+    meta: dict[str, Any] = {"format": "sharegpt"}
+    for k in ("id", "model", "dataset"):
+        if k in obj:
+            meta[k] = obj[k]
+    return [Sample(messages=messages, meta=meta)]
+
+
+# ------------------------------------------------------------------ alpaca
+@register_format("alpaca")
+def alpaca_to_samples(obj: Any, *, row_no: int | None = None) -> list[Sample]:
+    if not isinstance(obj, dict) or "instruction" not in obj:
+        raise _err(row_no, "alpaca needs {'instruction', 'input', 'output'}")
+    instruction = str(obj.get("instruction", ""))
+    extra = str(obj.get("input", "") or "")
+    user_text = instruction if not extra else f"{instruction}\n{extra}"
+    messages = [
+        Message.text(Role.USER, user_text),
+        Message.text(Role.ASSISTANT, str(obj.get("output", ""))),
+    ]
+    system = obj.get("system")
+    if system:
+        messages.insert(0, Message.text(Role.SYSTEM, str(system)))
+    return [Sample(messages=messages, meta={"format": "alpaca"})]
+
+
+# ---------------------------------------------------------- openai_messages
+@register_format("openai_messages")
+def openai_messages_to_samples(obj: Any, *, row_no: int | None = None) -> list[Sample]:
+    if not isinstance(obj, dict) or "messages" not in obj:
+        raise _err(row_no, "openai_messages needs {'messages': [...]}")
+    msgs = obj["messages"]
+    if not isinstance(msgs, list) or not msgs:
+        raise _err(row_no, "openai_messages 'messages' must be a non-empty list")
+    messages = [_message_from_dict(m, row_no) for m in msgs]
+    meta: dict[str, Any] = {"format": "openai_messages"}
+    for k in ("id", "model"):
+        if k in obj:
+            meta[k] = obj[k]
+    return [Sample(messages=messages, meta=meta)]
+
+
+# -------------------------------------------------------------- dpo_pairwise
+def _pref_messages(v: Any, row_no: int | None, name: str) -> list[Message]:
+    """chosen/rejected：消息列表 或 纯文本（视为单条 assistant 回复）."""
+    if isinstance(v, str):
+        return [Message.text(Role.ASSISTANT, v)]
+    if isinstance(v, list):
+        if not v:
+            raise _err(row_no, f"dpo '{name}' must be non-empty")
+        return [_message_from_dict(m, row_no) for m in v]
+    raise _err(row_no, f"dpo '{name}' must be str or list of messages")
+
+
+@register_format("dpo_pairwise")
+def dpo_pairwise_to_samples(obj: Any, *, row_no: int | None = None) -> list[Sample]:
+    if not isinstance(obj, dict) or "chosen" not in obj or "rejected" not in obj:
+        raise _err(row_no, "dpo_pairwise needs {'chosen', 'rejected'}")
+    messages: list[Message] = []
+    prompt = obj.get("prompt", obj.get("messages"))
+    if isinstance(prompt, str) and prompt:
+        messages = [Message.text(Role.USER, prompt)]
+    elif isinstance(prompt, list) and prompt:
+        messages = [_message_from_dict(m, row_no) for m in prompt]
+    chosen = _pref_messages(obj["chosen"], row_no, "chosen")
+    rejected = _pref_messages(obj["rejected"], row_no, "rejected")
+    return [
+        Sample(messages=messages, chosen=chosen, rejected=rejected, meta={"format": "dpo_pairwise"})
+    ]
+
+
+# ------------------------------------------------------------- pretrain_text
+@register_format("pretrain_text")
+def pretrain_text_to_samples(obj: Any, *, row_no: int | None = None) -> list[Sample]:
+    if isinstance(obj, str):
+        text = obj
+    elif isinstance(obj, dict) and isinstance(obj.get("text"), str):
+        text = obj["text"]
+    else:
+        raise _err(row_no, "pretrain_text needs a str or {'text': str}")
+    if not text.strip():
+        raise _err(row_no, "pretrain_text got empty text")
+    return [Sample(prompt=None, completion=text, meta={"format": "pretrain_text"})]

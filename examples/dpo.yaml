@@ -1,0 +1,28 @@
+# DPO 偏好对齐示例
+# 用法：mfschat train --config examples/dpo.yaml
+stage: dpo
+
+model:
+  model_name_or_path: outputs/sft-lora   # SFT 后的模型继续 DPO
+  dtype: bfloat16
+
+data:
+  data_files: ["data/preference_pairs.jsonl"]
+  format: dpo_pairwise
+  max_length: 4096
+
+dpo:
+  beta: 0.1
+  loss_type: sigmoid          # sigmoid/hinge/ipo/simpo
+  sync_ref_steps: 500         # 每 N 步把 policy 权重复制到 ref model（防 ref 过时）
+
+train:
+  lr: 5.0e-7
+  epochs: 1
+  batch_size: 2
+  grad_accum: 8
+  output_dir: outputs/dpo
+
+parallel:
+  backend: deepspeed
+  zero_stage: 3

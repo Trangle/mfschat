@@ -1,0 +1,40 @@
+# SFT + LoRA 微调示例
+# 用法：mfschat train --config examples/sft_lora.yaml
+# 覆盖：python -m mfschat.train.runner --config examples/sft_lora.yaml --set train.lr=1e-4
+stage: sft
+
+model:
+  model_name_or_path: Qwen/Qwen2.5-7B-Instruct
+  trust_remote_code: false
+  dtype: bfloat16
+  attn_implementation: auto   # auto/sdpa/flash_attention_2/eager（自动降级）
+
+data:
+  data_files: ["data/train.jsonl"]
+  format: sharegpt            # sharegpt/alpaca/openai_messages/pretrain_text
+  max_length: 4096
+  packing: false
+  num_workers: 4
+
+lora:
+  finetuning_type: lora       # lora/qlora/dora/rslora/pissa/freeze/full
+  lora_rank: 16
+  lora_alpha: 32
+  lora_dropout: 0.05
+  lora_target: all            # all=自动映射全部 Linear 层
+  use_unsloth: false          # 单卡加速可开（需 pip install 'mfschat[unsloth]'）
+
+train:
+  lr: 2.0e-4
+  epochs: 3
+  batch_size: 2
+  grad_accum: 8
+  warmup_ratio: 0.03
+  output_dir: outputs/sft-lora
+  logging_steps: 10
+  save_steps: 500
+
+parallel:
+  backend: deepspeed          # deepspeed/fsdp2
+  zero_stage: 2
+  cpu_offload: false

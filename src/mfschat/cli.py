@@ -1,0 +1,127 @@
+"""mfschat 统一命令行入口."""
+
+from __future__ import annotations
+
+import typer
+from rich.console import Console
+
+app = typer.Typer(name="mfschat", help="LLM 训练/微调/部署一体化平台", no_args_is_help=True)
+console = Console()
+
+
+@app.command()
+def train(
+    config: str = typer.Option(..., "--config", "-c", help="训练 YAML 配置文件"),
+    stage: str = typer.Option(None, help="覆盖配置中的 stage（sft/dpo/grpo/rm/pt/kto）"),
+):
+    """启动训练：mfschat train --config examples/sft_lora.yaml"""
+    from mfschat.train.runner import build_stage_config, load_yaml_config
+    from mfschat.train.stages.base import run_stage
+
+    cfg = load_yaml_config(config)
+    if stage:
+        cfg["stage"] = stage
+    run_stage(build_stage_config(cfg))
+    console.print("[green]训练任务已提交[/green]")
+
+
+@app.command()
+def serve(
+    model: str = typer.Option(..., "--model", "-m", help="模型路径或 HF id"),
+    backend: str = typer.Option("huggingface", help="huggingface | vllm | sglang"),
+    host: str = typer.Option("0.0.0.0", help="监听地址"),
+    port: int = typer.Option(8000, help="端口"),
+    tensor_parallel: int = typer.Option(1, "--tp", help="张量并行度（vllm/sglang）"),
+):
+    """启动 OpenAI 兼容 API 服务：mfschat serve -m <path> --backend vllm"""
+    from mfschat.serve.launch import launch_server
+
+    launch_server(
+        model_path=model,
+        backend=backend,
+        host=host,
+        port=port,
+        tensor_parallel_size=tensor_parallel,
+    )
+
+
+@app.command()
+def webui(
+    host: str = typer.Option("0.0.0.0", help="监听地址"),
+    port: int = typer.Option(7860, help="端口"),
+    share: bool = typer.Option(False, help="Gradio 公网分享"),
+):
+    """启动训练页面：mfschat webui"""
+    from mfschat.webui.app import launch_ui
+
+    launch_ui(server_name=host, server_port=port, share=share)
+
+
+@app.command()
+def evaluate(
+    model: str = typer.Option(..., "--model", "-m", help="模型路径或 HF id"),
+    dataset: str = typer.Option(..., "--dataset", "-d", help="评测 jsonl 文件"),
+    output: str = typer.Option("eval_results.jsonl", "--output", "-o", help="结果输出"),
+    backend: str = typer.Option("huggingface", help="huggingface | vllm | sglang"),
+):
+    """评测：mfschat evaluate -m <path> -d qa.jsonl"""
+    from mfschat.eval.runner import run_eval
+
+    run_eval(model, dataset, output, backend=backend)
+    console.print(f"[green]评测完成，结果写入 {output}[/green]")
+
+
+data_app = typer.Typer(help="数据层工具", no_args_is_help=True)
+app.add_typer(data_app, name="data")
+
+
+@data_app.command("inspect")
+def data_inspect(
+    path: str = typer.Argument(..., help="数据文件（json/jsonl）"),
+    format: str = typer.Option(None, "--format", "-f", help="强制指定格式"),
+    limit: int = typer.Option(3, help="打印样本数"),
+):
+    """检查数据文件：格式识别、样本统计、模态分布"""
+    from mfschat.data.formats import load_file
+    from mfschat.data.samples.manifest import DatasetManifest
+
+    samples = load_file(path, format=format)
+    manifest = DatasetManifest.from_samples(path, samples)
+    console.print(manifest.summary())
+    for s in samples[:limit]:
+        msgs = [(m.role.value, m.text_only()[:80]) for m in s.messages]
+        console.print(msgs)
+
+
+export_app = typer.Typer(help="模型导出工具", no_args_is_help=True)
+app.add_typer(export_app, name="export")
+
+
+@export_app.command("merge-lora")
+def export_merge_lora(
+    base: str = typer.Option(..., "--base", help="基座模型路径"),
+    adapter: str = typer.Option(..., "--adapter", help="LoRA adapter 路径"),
+    output: str = typer.Option(..., "--output", "-o", help="输出路径"),
+):
+    """合并 LoRA 权重到基座模型"""
+    from mfschat.export.merge import merge_lora
+
+    merge_lora(base, adapter, output)
+    console.print(f"[green]已合并保存到 {output}[/green]")
+
+
+@export_app.command("gguf")
+def export_gguf(
+    model: str = typer.Option(..., "--model", "-m", help="HF 模型路径"),
+    output: str = typer.Option(..., "--output", "-o", help="输出 gguf 文件"),
+    quant: str = typer.Option("q8_0", help="量化类型"),
+):
+    """导出 GGUF（llama.cpp / Ollama 本地部署用）"""
+    from mfschat.export.gguf import export_gguf as _export
+
+    _export(model, output, quant=quant)
+    console.print(f"[green]GGUF 已导出到 {output}[/green]")
+
+
+if __name__ == "__main__":
+    app()

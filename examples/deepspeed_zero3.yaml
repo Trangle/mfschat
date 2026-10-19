@@ -1,0 +1,73 @@
+# DeepSpeed ZeRO-3 配置模板（YAML 写法，可转 json 后传 --deepspeed）
+# 由 mfschat.train.parallel.build_ds_config(parallel, train) 等价生成；
+# 手写模板与代码生成二选一，建议用代码生成避免手写漂移。
+#
+# 适用：单机多卡 / 多机，70B 级模型 LoRA 或全参微调。
+
+# 每卡 micro batch；全局 batch = micro * grad_accum * world_size
+train_micro_batch_size_per_gpu: 2
+gradient_accumulation_steps: 8
+
+bf16:
+  enabled: true            # A100/H100 用 bf16；老卡改 fp16 段
+# fp16:
+#   enabled: true
+#   loss_scale: 0
+#   initial_scale_power: 16
+#   loss_scale_window: 1000
+#   hysteresis: 2
+#   min_loss_scale: 1
+
+optimizer:
+  type: AdamW
+  params:
+    lr: 2.0e-4
+    betas: [0.9, 0.999]
+    eps: 1.0e-8
+    weight_decay: 0.0
+
+scheduler:
+  type: WarmupDecayLR
+  params:
+    warmup_min_lr: 0
+    warmup_max_lr: 2.0e-4
+    warmup_num_steps: 100
+    total_num_steps: 3000
+
+zero_optimization:
+  stage: 3
+  allgather_partitions: true
+  allgather_bucket_size: 5.0e8
+  overlap_comm: true
+  reduce_scatter: true
+  reduce_bucket_size: 5.0e8
+  contiguous_gradients: true
+
+  # ---- 参数 offload（二选一，默认关闭；开则慢但省显存） ----
+  # offload_param:
+  #   device: cpu
+  #   pin_memory: true
+  # offload_param:                       # NVMe 版
+  #   device: nvme
+  #   nvme_path: /tmp/ds_nvme
+  #   pin_memory: true
+  #   buffer_count: 5
+  #   buffer_size: 1.0e8
+  #   max_in_cpu: 1.0e9
+
+  # ---- optimizer 状态 offload（二选一，stage2/3 通用） ----
+  # offload_optimizer:
+  #   device: cpu
+  #   pin_memory: true
+
+  # ---- ZeRO++（多机时降跨机通信，仅 stage=3） ----
+  # zero_hierarchical_allgather: true
+  # zero_quantized_weights: true
+  # zero_quantized_gradients: true
+
+# ---- Ulysses 序列并行（长上下文 32k+ 时打开，需 deepspeed 官方 ulysses 支持） ----
+# sequence_parallel_size: 2   # 需整除 head 数与 GPU 总数
+
+gradient_clipping: 1.0
+steps_per_print: 10
+wall_clock_breakdown: false

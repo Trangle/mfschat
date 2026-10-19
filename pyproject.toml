@@ -1,0 +1,98 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "mfschat"
+version = "0.1.0"
+description = "LLM 训练/微调/部署一体化平台：SFT/LoRA/RLHF(GRPO/DPO/PPO)、多模态数据四层架构、4D/5D 并行、vLLM/SGLang 部署"
+readme = "README.md"
+license = { text = "Apache-2.0" }
+requires-python = ">=3.12"
+authors = [{ name = "aifor" }]
+keywords = ["llm", "sft", "lora", "rlhf", "grpo", "vllm", "deepspeed", "megatron"]
+classifiers = [
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "License :: OSI Approved :: Apache Software License",
+]
+
+dependencies = [
+    # ---- 训练底座（最新版，uv.lock 锁定） ----
+    "torch>=2.8",
+    "transformers>=4.57",
+    "peft>=0.17",
+    "trl>=0.22",
+    "accelerate>=1.10",
+    "datasets>=4.0",
+    "tokenizers>=0.22",
+    "deepspeed>=0.17",
+    # ---- 数据 ----
+    "numpy>=2",
+    "pyarrow>=18",
+    "pillow>=11",
+    "jinja2>=3.1",
+    # ---- 配置/CLI ----
+    "pydantic>=2.10",
+    "pyyaml>=6.0",
+    "typer>=0.16",
+    "rich>=13.9",
+    "python-dotenv>=1.0",
+    # ---- 可观测 ----
+    "tensorboard>=2.20",
+    "wandb>=0.19",
+]
+
+[project.optional-dependencies]
+# 推理引擎（按需安装）
+vllm = ["vllm>=0.10"]
+sglang = ["sglang>=0.4.0"]
+# OpenAI 兼容 API 服务
+serve = ["fastapi>=0.115", "uvicorn[standard]>=0.32", "sse-starlette>=2.1"]
+# 训练页面
+webui = ["gradio>=5.0"]
+# 单卡 LoRA/GRPO 加速（需 NVIDIA GPU + Triton）
+unsloth = ["unsloth>=2025.10.1"]
+# Megatron-LM 4D/5D 并行（需 GPU；megatron-lm 不在 PyPI，手动安装：
+#   pip install git+https://github.com/NVIDIA/Megatron-LM.git
+# transformer-engine 按 CUDA 版本另装）
+megatron = []
+# 评测
+eval = ["lm-eval>=0.4.9"]
+# 以下为代码内错误指引中引用的 extras（多为核心依赖的别名，保证指引有效）
+lora = ["peft>=0.17"]
+qlora = ["bitsandbytes>=0.45"]
+deepspeed = ["deepspeed>=0.17"]
+train = ["pyyaml>=6.0"]
+# 全量开发环境
+dev = ["pytest>=8.3", "ruff>=0.8"]
+
+[project.scripts]
+mfschat = "mfschat.cli:app"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/mfschat"]
+
+[tool.uv]
+# 默认用 PyPI（含 CUDA 的 torch wheel，适合 GPU 机器）。
+# 纯 CPU 开发机：uv sync 后执行
+#   uv pip install --force-reinstall torch --index-url https://download.pytorch.org/whl/cpu
+# 或设置环境变量 UV_INDEX_URL 指向 cpu index 再 sync。
+package = true
+
+[tool.ruff]
+target-version = "py312"
+line-length = 100
+
+[tool.ruff.lint]
+select = ["E", "F", "UP", "I"]
+
+[tool.ruff.lint.per-file-ignores]
+# 测试里有意做函数内懒导入（防 torch 污染顶层 import 断言）
+"tests/*" = ["E402"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]

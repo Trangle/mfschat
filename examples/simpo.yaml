@@ -1,0 +1,22 @@
+# SimPO 偏好优化示例（单模型，无需 reference model）
+# 用法：mfschat train --config examples/simpo.yaml
+stage: simpo
+
+model:
+  model_name_or_path: outputs/sft-lora
+  dtype: bfloat16
+
+data:
+  data_files: ["data/preference_pairs.jsonl"]
+  format: dpo_pairwise
+  max_length: 4096
+
+simpo:
+  beta: 2.0    # 论文默认 2.0（reward 缩放）
+  gamma: 1.0   # 论文默认 0.5~1.0（目标 margin）
+
+train:
+  lr: 8.0e-6
+  epochs: 1
+  batch_size: 2
+  grad_accum: 4

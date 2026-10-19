@@ -1,0 +1,21 @@
+# ORPO 偏好优化示例（单模型，无需 reference model）
+# 用法：mfschat train --config examples/orpo.yaml
+stage: orpo
+
+model:
+  model_name_or_path: outputs/sft-lora
+  dtype: bfloat16
+
+data:
+  data_files: ["data/preference_pairs.jsonl"]
+  format: dpo_pairwise
+  max_length: 4096
+
+orpo:
+  lambda: 0.1   # 论文默认 0.1：NLL(chosen) + lambda * odds-ratio loss
+
+train:
+  lr: 8.0e-6
+  epochs: 1
+  batch_size: 2
+  grad_accum: 4

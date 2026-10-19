@@ -51,7 +51,7 @@ def run(cfg: StageConfig) -> None:
         raise ValueError("无有效 RM 偏好对（需要 chosen 与 rejected 均非空）")
     print(f"[mfschat][rm] 偏好对数: {len(rows)}")
 
-    model = load_causal_lm(cfg.model_name_or_path, model_cfg)
+    model = load_causal_lm(cfg.model_name_or_path, model_cfg, section(cfg, "parallel"))
     model = maybe_apply_lora(model, cfg)
 
     base_args = build_training_args(cfg, train_cfg)

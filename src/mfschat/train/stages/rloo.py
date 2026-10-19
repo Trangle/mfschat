@@ -91,7 +91,7 @@ def run(cfg: StageConfig) -> None:
                 "rl.use_vllm=true 但未安装 vllm，请执行: pip install 'mfschat[vllm]'"
             )
 
-    model = load_causal_lm(cfg.model_name_or_path, model_cfg)
+    model = load_causal_lm(cfg.model_name_or_path, model_cfg, section(cfg, "parallel"))
     model = maybe_apply_lora(model, cfg)
 
     base_args = build_training_args(cfg, train_cfg)

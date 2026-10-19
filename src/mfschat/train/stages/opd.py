@@ -65,7 +65,7 @@ def run(cfg: StageConfig) -> None:
         prompts.append(tokenizer.decode(ids, skip_special_tokens=False))
     print(f"[mfschat][opd] prompt 数: {len(prompts)}, teacher: {teacher_path}")
 
-    model = load_causal_lm(cfg.model_name_or_path, model_cfg)
+    model = load_causal_lm(cfg.model_name_or_path, model_cfg, section(cfg, "parallel"))
     model = maybe_apply_lora(model, cfg)
 
     base_args = build_training_args(cfg, train_cfg)

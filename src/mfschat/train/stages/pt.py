@@ -63,7 +63,7 @@ def run(cfg: StageConfig) -> None:
     n_tok = sum(len(e["input_ids"]) for e in examples)
     print(f"[mfschat][pt] 块数: {len(examples)}，token 总数: {n_tok}")
 
-    model = load_causal_lm(cfg.model_name_or_path, model_cfg)
+    model = load_causal_lm(cfg.model_name_or_path, model_cfg, section(cfg, "parallel"))
     model = maybe_apply_lora(model, cfg)
 
     args = build_training_args(cfg, train_cfg)

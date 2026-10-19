@@ -156,14 +156,14 @@ def run(cfg: StageConfig) -> None:
         f" 其余走 {default_domain}），老师: {list(teachers)}"
     )
 
-    model = load_causal_lm(cfg.model_name_or_path, model_cfg)
+    model = load_causal_lm(cfg.model_name_or_path, model_cfg, section(cfg, "parallel"))
     model = maybe_apply_lora(model, cfg)
 
     # 老师模型全部在 stage 侧加载（dtype 与学生一致）
     teacher_models = {}
     for domain, path in teachers.items():
         print(f"[mfschat][mopd] 加载老师 [{domain}]: {path}")
-        teacher_models[domain] = load_causal_lm(path, model_cfg)
+        teacher_models[domain] = load_causal_lm(path, model_cfg, section(cfg, "parallel"))
 
     base_args = build_training_args(cfg, train_cfg)
     distill_kwargs = dict(

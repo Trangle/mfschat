@@ -105,7 +105,9 @@ def _mm_collator(tokenizer):
                 [list(v) + [pad_val] * (max_len - len(v)) for v in vals],
                 dtype=torch.long,
             )
-        # 视觉特征：processor 返回 np 数组/list，逐样本堆叠
+        # 视觉特征：processor 返回 np 数组，逐样本堆叠。
+        # 不同样本分辨率/图片数不同会导致形状不一致，此时明确报错
+        # （混分辨率 batch 需先统一预处理），不静默丢弃。
         vis_keys = set()
         for f in features:
             vis_keys.update(
@@ -115,8 +117,12 @@ def _mm_collator(tokenizer):
             vals = [f[key] for f in features if key in f]
             try:
                 batch[key] = torch.stack([torch.as_tensor(v) for v in vals])
-            except Exception:  # noqa: BLE001 - 形状不一致时跳过该特征
-                pass
+            except Exception as e:  # noqa: BLE001
+                raise ValueError(
+                    f"多模态 collate 失败：各样本 '{key}' 形状不一致 "
+                    f"（{[getattr(v, 'shape', None) for v in vals]}），"
+                    f"请统一图片分辨率/数量。原始错误：{e}"
+                ) from e
         return batch
 
     return collate
@@ -155,7 +161,7 @@ def run(cfg: StageConfig) -> None:
     if is_mm:
         model = load_vlm(cfg.model_name_or_path, model_cfg)
     else:
-        model = load_causal_lm(cfg.model_name_or_path, model_cfg)
+        model = load_causal_lm(cfg.model_name_or_path, model_cfg, section(cfg, "parallel"))
     model = maybe_apply_lora(model, cfg)
 
     args = build_training_args(cfg, train_cfg)

@@ -43,10 +43,12 @@ __all__ = [
     "read_records",
     "render_chat",
     "require_cuda",
+    "resolve_resume_checkpoint",
     "rm_rows",
     "samples_from_records",
     "section",
     "tokenize_sft_example",
+    "train_with_resume",
 ]
 
 
@@ -526,6 +528,52 @@ def build_config(cls, kwargs: dict, label: str):
     if dropped:
         print(f"[mfschat] {label}: 当前版本不支持以下参数，已忽略: {dropped}")
     return cls(**kept)
+
+
+# ---------------------------------------------------------------- 断点续训
+def resolve_resume_checkpoint(output_dir: str, resume: Any = None) -> str | None:
+    """解析 train.resume 配置 -> checkpoint 路径（无则返回 None）.
+
+    resume 取值：
+    - None / False / "none"：不续训
+    - True / "auto" / "latest"：output_dir 下最新的 checkpoint-*
+    - 路径字符串：直接用该 checkpoint 目录
+    """
+    if resume is None or resume is False:
+        return None
+    if isinstance(resume, str):
+        r = resume.strip().lower()
+        if r in ("none", "no", "false", ""):
+            return None
+        if r not in ("auto", "latest", "true", "yes"):
+            # 视为路径
+            if not os.path.isdir(resume):
+                raise ValueError(f"train.resume 指向的 checkpoint 不存在：{resume}")
+            return resume
+    # auto：找最新的 checkpoint-*
+    if not os.path.isdir(output_dir):
+        return None
+    ckpts = []
+    for name in os.listdir(output_dir):
+        if name.startswith("checkpoint-"):
+            suffix = name.split("-", 1)[1]
+            if suffix.isdigit():
+                ckpts.append((int(suffix), os.path.join(output_dir, name)))
+    if not ckpts:
+        print(f"[mfschat] resume=auto 但 {output_dir} 下无 checkpoint，从头训练")
+        return None
+    ckpts.sort()
+    path = ckpts[-1][1]
+    print(f"[mfschat] 断点续训：{path}")
+    return path
+
+
+def train_with_resume(trainer, cfg, train_cfg: dict):
+    """trainer.train() 的续训封装：读 train.resume，调 resume_from_checkpoint."""
+    ckpt = resolve_resume_checkpoint(cfg.output_dir, train_cfg.get("resume"))
+    if ckpt:
+        return trainer.train(resume_from_checkpoint=ckpt)
+    return trainer.train()
 
 
 def build_training_args(cfg, train_cfg: dict, **overrides):

@@ -19,6 +19,7 @@ from ._common import (
     read_records,
     samples_from_records,
     section,
+    train_with_resume,
 )
 from ._pref import masked_mean_logps, pref_collator, tokenize_pref_pair
 from .base import StageConfig, register_stage
@@ -122,6 +123,6 @@ def run(cfg: StageConfig) -> None:
         data_collator=pref_collator,
         **maybe_muon_optimizers(model, train_cfg),
     )
-    trainer.train()
+    train_with_resume(trainer, cfg, train_cfg)
     trainer.save_model(cfg.output_dir)
     print(f"[mfschat][simpo] 完成，模型已保存到 {cfg.output_dir}")

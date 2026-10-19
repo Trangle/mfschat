@@ -26,6 +26,7 @@ from ._common import (
     rm_rows,
     samples_from_records,
     section,
+    train_with_resume,
 )
 from .base import StageConfig, register_stage
 
@@ -82,6 +83,6 @@ def run(cfg: StageConfig) -> None:
         train_dataset=Dataset.from_list(rows),
         processing_class=tokenizer,
     )
-    trainer.train()
+    train_with_resume(trainer, cfg, train_cfg)
     trainer.save_model(cfg.output_dir)
     print(f"[mfschat][rm] 完成，RM 已保存到 {cfg.output_dir}")

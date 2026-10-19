@@ -147,5 +147,26 @@ def export_gguf(
     console.print(f"[green]GGUF 已导出到 {output}[/green]")
 
 
+@export_app.command("quant")
+def export_quant(
+    method: str = typer.Option(..., "--method", help="bnb-4bit | awq | gptq"),
+    model: str = typer.Option(..., "--model", "-m", help="HF 模型路径"),
+    output: str = typer.Option(..., "--output", "-o", help="输出目录"),
+    bits: int = typer.Option(4, help="GPTQ 位数"),
+    group_size: int = typer.Option(128, help="量化 group size"),
+    calib: str = typer.Option(None, "--calib", help="校准数据：文本文件路径（每行一条）"),
+):
+    """量化导出：mfschat export quant --method awq -m <path> -o <dir>"""
+    from mfschat.export.quant import quantize
+
+    kwargs: dict = {}
+    if method.lower() == "gptq":
+        kwargs = {"bits": bits, "group_size": group_size, "calibration": calib}
+    elif method.lower() == "awq" and calib:
+        kwargs = {"calib_data": calib}
+    quantize(method, model, output, **kwargs)
+    console.print(f"[green]量化模型已导出到 {output}[/green]")
+
+
 if __name__ == "__main__":
     app()

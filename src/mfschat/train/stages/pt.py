@@ -22,6 +22,7 @@ from ._common import (
     read_records,
     samples_from_records,
     section,
+    train_with_resume,
 )
 from .base import StageConfig, register_stage
 
@@ -74,6 +75,6 @@ def run(cfg: StageConfig) -> None:
         data_collator=DataCollatorForLanguageModeling(tokenizer, mlm=False),
         processing_class=tokenizer,
     )
-    trainer.train()
+    train_with_resume(trainer, cfg, train_cfg)
     trainer.save_model(cfg.output_dir)
     print(f"[mfschat][pt] 完成，模型已保存到 {cfg.output_dir}")

@@ -36,6 +36,7 @@ from ._common import (
     render_chat,
     samples_from_records,
     section,
+    train_with_resume,
 )
 from .base import StageConfig, register_stage
 
@@ -273,6 +274,6 @@ def run(cfg: StageConfig) -> None:
         processing_class=tokenizer,
         **maybe_muon_optimizers(model, train_cfg),
     )
-    trainer.train()
+    train_with_resume(trainer, cfg, train_cfg)
     trainer.save_model(cfg.output_dir)
     print(f"[mfschat][mopd] 完成，模型已保存到 {cfg.output_dir}")

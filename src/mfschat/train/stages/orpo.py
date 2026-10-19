@@ -22,6 +22,7 @@ from ._common import (
     read_records,
     samples_from_records,
     section,
+    train_with_resume,
 )
 from ._pref import (
     log_odds_from_mean_logp,
@@ -133,6 +134,6 @@ def run(cfg: StageConfig) -> None:
         data_collator=pref_collator,
         **maybe_muon_optimizers(model, train_cfg),
     )
-    trainer.train()
+    train_with_resume(trainer, cfg, train_cfg)
     trainer.save_model(cfg.output_dir)
     print(f"[mfschat][orpo] 完成，模型已保存到 {cfg.output_dir}")

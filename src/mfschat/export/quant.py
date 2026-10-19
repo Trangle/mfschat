@@ -56,13 +56,20 @@ def export_awq(
     quant_config: dict[str, Any] | None = None,
     calib_data: str | list[str] = "pileval",
 ) -> str:
-    """AWQ 量化导出。需 autoawq（仅支持部分 LLaMA/Qwen 架构）."""
+    """AWQ 量化导出。需 autoawq（仅支持部分 LLaMA/Qwen 架构）.
+
+    autoawq 0.2.x 实测签名：quantize(tokenizer, quant_config, calib_data)。
+    """
     try:
         from awq import AutoAWQForCausalLM
     except ImportError as e:
         raise RuntimeError(
             f"AWQ 量化需要 autoawq，请执行：pip install autoawq，原始错误：{e}"
         ) from e
+    try:
+        from transformers import AutoTokenizer
+    except ImportError as e:
+        raise RuntimeError(f"AWQ 量化需要 transformers：{e}") from e
 
     quant_config = quant_config or {
         "zero_point": True,
@@ -71,10 +78,15 @@ def export_awq(
         "version": "GEMM",
     }
     print(f"[mfschat] AWQ quantizing {model_path} ...")
+    tokenizer = AutoTokenizer.from_pretrained(model_path, trust_remote_code=True)
     model = AutoAWQForCausalLM.from_pretrained(model_path, safetensors=True, trust_remote_code=True)
-    model.quantize(calib_data, quant_config=quant_config)
+    model.quantize(tokenizer, quant_config=quant_config, calib_data=calib_data)
     os.makedirs(output_dir, exist_ok=True)
     model.save_quantized(output_dir)
+    try:
+        tokenizer.save_pretrained(output_dir)
+    except Exception as e:
+        print(f"[mfschat] warn: tokenizer save failed: {e}")
     print(f"[mfschat] AWQ model saved to {output_dir}")
     return output_dir
 
@@ -84,9 +96,13 @@ def export_gptq(
     output_dir: str,
     bits: int = 4,
     group_size: int = 128,
-    dataset: str = "c4",
+    calibration: list[str] | str | None = None,
 ) -> str:
-    """GPTQ 量化导出。需 gptqmodel（auto-gptq 的后继）."""
+    """GPTQ 量化导出。需 gptqmodel（auto-gptq 的后继，7.6.0 实测 API）.
+
+    :param calibration: 校准文本列表，或每行一条文本的文件路径；
+        为 None 时用 gptqmodel 内置默认。
+    """
     try:
         from gptqmodel import GPTQModel, QuantizeConfig
     except ImportError as e:
@@ -94,10 +110,14 @@ def export_gptq(
             f"GPTQ 量化需要 gptqmodel，请执行：pip install gptqmodel，原始错误：{e}"
         ) from e
 
+    if isinstance(calibration, str):
+        with open(calibration, encoding="utf-8") as f:
+            calibration = [line.strip() for line in f if line.strip()]
+
     print(f"[mfschat] GPTQ quantizing {model_path} ({bits}bit) ...")
-    qconf = QuantizeConfig(bits=bits, group_size=group_size, dataset=dataset)
+    qconf = QuantizeConfig(bits=bits, group_size=group_size)
     model = GPTQModel.load(model_path, qconf)
-    model.quantize()
+    model.quantize(calibration=calibration)
     os.makedirs(output_dir, exist_ok=True)
     model.save(output_dir)
     print(f"[mfschat] GPTQ model saved to {output_dir}")

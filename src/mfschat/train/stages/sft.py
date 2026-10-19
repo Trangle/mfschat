@@ -20,6 +20,8 @@ cfg.extra 参数（-> 默认值）：
     train.logging_steps -> 10 | train.save_steps -> 500
     train.gradient_checkpointing -> False | train.seed -> 42
     train.report_to: none | tensorboard | wandb -> none
+    train.optim: adamw_torch | muon -> adamw_torch
+        （muon 时矩阵参数用 Muon 大 lr=muon_lr（默认 lr*100），其余走 AdamW）
     parallel.backend: deepspeed | none -> deepspeed
     parallel.zero_stage: 1 | 2 | 3 -> 2
     parallel.cpu_offload: bool -> False
@@ -32,6 +34,7 @@ from ._common import (
     load_causal_lm,
     load_tokenizer,
     maybe_apply_lora,
+    maybe_muon_optimizers,
     msgs_to_dicts,
     pack_tokenized,
     read_records,
@@ -94,6 +97,7 @@ def run(cfg: StageConfig) -> None:
         train_dataset=Dataset.from_list(examples),
         data_collator=DataCollatorForLanguageModeling(tokenizer, mlm=False),
         processing_class=tokenizer,
+        **maybe_muon_optimizers(model, train_cfg),
     )
     trainer.train()
     trainer.save_model(cfg.output_dir)

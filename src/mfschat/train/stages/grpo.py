@@ -33,10 +33,14 @@ cfg.extra 参数（-> 默认值）：
     rl.vllm_gpu_memory_utilization: float -> 0.5
     rl.vllm_tensor_parallel_size: int -> 1
     rl.log_completions: bool -> False
-    rl.loss_type: grpo | bnpo | dr_grpo -> grpo
+    rl.loss_type: grpo | bnpo | dr_grpo | dapo | cispo | sapo | luspo | vespo | gspo
+        -> grpo（gspo 是便捷别名：自动设为 grpo + importance_sampling_level=sequence，
+        即 GSPO 论文配置；luspo 要求 sequence 级别）
+    rl.importance_sampling_level: token | sequence -> token
+        （sequence = 序列级重要性权重，GSPO 式；luspo 强制 sequence）
     rl.scale_rewards: bool -> True
     lora.*: 同 sft（GRPO 支持 LoRA）
-    train.*: 同 sft（lr 默认 1e-6，epochs 默认 1）
+    train.*: 同 sft（lr 默认 1e-6，epochs 默认 1；train.optim=muon 可用）
     parallel.*: 同 sft（GRPO 建议 zero_stage=3 + cpu_offload）
 """
 
@@ -51,12 +55,27 @@ from ._common import (
     load_causal_lm,
     load_tokenizer,
     maybe_apply_lora,
+    maybe_muon_optimizers,
     read_records,
     require_cuda,
     samples_from_records,
     section,
 )
 from .base import StageConfig, register_stage
+
+
+def resolve_grpo_loss(loss_type: str, importance_sampling_level: str) -> tuple[str, str]:
+    """解析 GRPO loss 配置（含 gspo 便捷别名）.
+
+    gspo -> (grpo, sequence)，即 GSPO 论文配置（序列级重要性权重）；
+    luspo 强制 sequence 级别。
+    """
+    lt, isl = loss_type or "grpo", importance_sampling_level or "token"
+    if lt == "gspo":
+        lt, isl = "grpo", "sequence"
+    if lt == "luspo" and isl != "sequence":
+        isl = "sequence"
+    return lt, isl
 
 
 def _make_reward_adapters(reward_names: list[str], reward_kwargs: dict) -> list:
@@ -193,6 +212,12 @@ def run(cfg: StageConfig) -> None:
     model = maybe_apply_lora(model, cfg)
 
     base_args = build_training_args(cfg, train_cfg)
+    loss_type, isl = resolve_grpo_loss(
+        rl_cfg.get("loss_type", "grpo"),
+        rl_cfg.get("importance_sampling_level", "token"),
+    )
+    if rl_cfg.get("loss_type") == "gspo":
+        print("[mfschat][grpo] loss_type=gspo -> grpo + importance_sampling_level=sequence")
     grpo_kwargs = dict(
         output_dir=base_args.output_dir,
         learning_rate=base_args.learning_rate,
@@ -223,7 +248,8 @@ def run(cfg: StageConfig) -> None:
         log_completions=rl_cfg.get("log_completions", False),
         reward_weights=weights,
         scale_rewards=rl_cfg.get("scale_rewards", True),
-        loss_type=rl_cfg.get("loss_type", "grpo"),
+        loss_type=loss_type,
+        importance_sampling_level=isl,
         mask_truncated_completions=rl_cfg.get("mask_truncated_completions", False),
         use_vllm=use_vllm,
         vllm_mode=rl_cfg.get("vllm_mode", "colocate"),
@@ -250,6 +276,7 @@ def run(cfg: StageConfig) -> None:
         args=args,
         train_dataset=Dataset.from_list(rows),
         processing_class=tokenizer,
+        **maybe_muon_optimizers(model, train_cfg),
     )
     trainer.train()
     trainer.save_model(cfg.output_dir)

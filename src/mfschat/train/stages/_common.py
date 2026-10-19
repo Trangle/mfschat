@@ -33,6 +33,7 @@ __all__ = [
     "load_causal_lm",
     "load_tokenizer",
     "maybe_apply_lora",
+    "maybe_muon_optimizers",
     "msgs_to_dicts",
     "pack_tokenized",
     "read_records",
@@ -357,6 +358,38 @@ def maybe_apply_lora(model, cfg):
             "mfschat.train.lora 模块尚未就绪（并行开发中），finetuning_type=full 可直接全参训练"
         ) from e
     return init_adapter(model, lora_cfg)
+
+
+def maybe_muon_optimizers(model, train_cfg: dict) -> dict:
+    """train.optim=muon 时构造 Muon 优化器，供 trainer(optimizers=...) 使用.
+
+    返回 {}（不用 Muon）或 {"optimizers": (optim, None)}（用 Muon，
+    scheduler 由 Trainer 按 train_cfg 自动创建）。其余 optim 取值
+    （adamw_torch / adamw_8bit / ...）走 transformers 原生 optim 参数，
+    这里返回 {} 不干预。
+    """
+    optim = (train_cfg.get("optim") or "adamw_torch").lower()
+    if optim != "muon":
+        return {}
+    from mfschat.train.muon import Muon
+
+    lr = float(train_cfg.get("lr", 2e-5))
+    # Muon 对矩阵参数习惯用大 lr；若用户没显式给 muon_lr，按 adam lr 的 100x 估
+    muon_lr = float(train_cfg.get("muon_lr", lr * 100))
+    opt = Muon(
+        model.parameters(),
+        lr=muon_lr,
+        adam_lr=lr,
+        momentum=float(train_cfg.get("muon_momentum", 0.95)),
+        nesterov=bool(train_cfg.get("muon_nesterov", True)),
+        ns_steps=int(train_cfg.get("muon_ns_steps", 5)),
+        weight_decay=float(train_cfg.get("weight_decay", 0.0)),
+    )
+    print(
+        f"[mfschat] 优化器: Muon (矩阵 lr={muon_lr}, 其余 AdamW lr={lr}, "
+        f"矩阵参数 {len(opt.muon_params)} 个)"
+    )
+    return {"optimizers": (opt, None)}
 
 
 # ---------------------------------------------------------------- 训练参数

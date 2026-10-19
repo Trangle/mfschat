@@ -1,0 +1,29 @@
+# MOPD 多老师蒸馏示例（Multi-teacher On-Policy Distillation）
+# 用法：mfschat train --config examples/mopd.yaml
+# 数据每行带 meta.domain（如 {"messages": [...], "meta": {"domain": "math"}}），
+# 按 domain 路由到对应专家老师；在学生自己的 rollout 上蒸馏。
+stage: mopd
+
+model:
+  model_name_or_path: Qwen/Qwen2.5-7B-Instruct  # 学生
+  dtype: bfloat16
+
+mopd:
+  default_domain: math
+  teachers:
+    math: ./experts/math_expert      # 数学专家（RL/SFT 训好的）
+    code: ./experts/code_expert      # 代码专家
+    agent: ./experts/agent_expert    # agent 专家
+  beta: 0.5
+  temperature: 1.0
+  max_completion_length: 512
+
+data:
+  data_files: ["data/mixed_prompts.jsonl"]  # 各行 meta.domain 指明领域
+  format: openai_messages
+  max_length: 2048
+
+train:
+  lr: 1.0e-6
+  epochs: 2
+  batch_size: 4

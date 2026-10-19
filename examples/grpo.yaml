@@ -15,6 +15,7 @@ rl:
   num_generations: 8          # 每 prompt 采样组大小
   max_completion_length: 512
   advantage_estimator: grpo   # grpo/reinforce_plus_plus/remax/rloo
+  loss_type: gspo          # gspo=序列级重要性权重（GSPO）；或 grpo/dapo/dr_grpo/cispo/sapo/luspo/vespo
   online_filtering: true      # DAPO 组过滤：全对/全错组丢弃，防坍缩
   kl_coef: 0.02
   reward_names:               # 走 mfschat.data.rewards.REWARD_REGISTRY

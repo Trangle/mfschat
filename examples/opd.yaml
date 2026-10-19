@@ -1,0 +1,28 @@
+# OPD 蒸馏示例（On-Policy Distillation，TRL DistillationTrainer）
+# 用法：mfschat train --config examples/opd.yaml
+stage: opd
+
+model:
+  model_name_or_path: Qwen/Qwen2.5-0.5B-Instruct  # 学生
+  dtype: bfloat16
+
+opd:
+  teacher_model: Qwen/Qwen2.5-1.5B-Instruct  # 老师（需与学生同词表）
+  beta: 0.5                # JSD 插值：0=forward KL，0.5=JSD，1=reverse KL
+  temperature: 1.0
+  max_completion_length: 512
+
+data:
+  data_files: ["data/prompts.jsonl"]
+  format: openai_messages
+  max_length: 2048
+
+lora:
+  finetuning_type: lora
+  lora_rank: 16
+
+train:
+  lr: 1.0e-6
+  epochs: 3
+  batch_size: 4
+  optim: muon             # 可选：Muon 优化器（矩阵大 lr，其余 AdamW）

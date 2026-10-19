@@ -449,6 +449,50 @@ def t_load_yaml_roundtrip():
         os.unlink(path)
 
 
+# ---------- 断点续训 ----------
+
+
+def t_resume_none():
+    from mfschat.train.stages._common import resolve_resume_checkpoint
+
+    assert resolve_resume_checkpoint("/tmp/xyz", None) is None
+    assert resolve_resume_checkpoint("/tmp/xyz", False) is None
+    assert resolve_resume_checkpoint("/tmp/xyz", "none") is None
+
+
+def t_resume_auto():
+    import os
+    import tempfile
+
+    from mfschat.train.stages._common import resolve_resume_checkpoint
+
+    with tempfile.TemporaryDirectory() as d:
+        for n in (100, 300, 50):
+            os.makedirs(os.path.join(d, f"checkpoint-{n}"))
+        got = resolve_resume_checkpoint(d, "auto")
+        assert got is not None and got.endswith("checkpoint-300"), got
+        assert resolve_resume_checkpoint(d, True).endswith("checkpoint-300")
+        assert resolve_resume_checkpoint(os.path.join(d, "empty"), "auto") is None
+
+
+def t_resume_explicit_path():
+    import os
+    import tempfile
+
+    from mfschat.train.stages._common import resolve_resume_checkpoint
+
+    with tempfile.TemporaryDirectory() as d:
+        p = os.path.join(d, "checkpoint-7")
+        os.makedirs(p)
+        assert resolve_resume_checkpoint(d, p) == p
+        try:
+            resolve_resume_checkpoint(d, os.path.join(d, "nope"))
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("不存在的路径应抛 ValueError")
+
+
 TESTS = [
     ("args 默认值", t_args_defaults),
     ("args from_dict", t_args_from_dict),
@@ -462,6 +506,9 @@ TESTS = [
     ("ulysses 非法 sp_size", t_ulysses_bad_sp),
     ("megatron 参数直通", t_megatron_passthrough),
     ("ds key 对齐 deepspeed0.19", t_ds_keys_match_deepspeed_schema),
+    ("resume 不续训", t_resume_none),
+    ("resume auto 选最新", t_resume_auto),
+    ("resume 显式路径", t_resume_explicit_path),
     ("megatron 缺包提示", t_megatron_missing_pkg),
     ("lora 类型归一化", t_lora_ftype_normalize),
     ("lora target 解析", t_lora_target_default_and_list),

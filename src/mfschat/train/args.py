@@ -89,6 +89,7 @@ class TrainArgs:
     logging_steps: int = 10
     save_steps: int = 500
     save_total_limit: int = 3
+    resume: str = "none"  # none / auto / checkpoint 路径：断点续训
     seed: int = 42
     report_to: str = "none"  # none / tensorboard / wandb
 

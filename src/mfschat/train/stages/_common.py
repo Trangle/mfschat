@@ -1,0 +1,503 @@
+"""train/stages 共享小工具（私有模块，不对外导出）.
+
+约定：
+- heavy 依赖（torch / transformers / trl / datasets）全部函数内懒导入；
+  本模块顶层只允许标准库 + mfschat.data。
+- cfg.extra 的 YAML 结构（见 examples/*.yaml）：
+    model:    {dtype, attn_implementation, trust_remote_code}
+    data:     {format, max_length, packing}
+    lora:     {finetuning_type, lora_rank, lora_alpha, lora_dropout, lora_target, use_unsloth}
+    train:    {lr, epochs, batch_size, grad_accum, warmup_ratio, logging_steps,
+               save_steps, save_total_limit, seed, report_to, gradient_checkpointing}
+    parallel: {backend, zero_stage, cpu_offload}
+"""
+
+from __future__ import annotations
+
+import inspect
+import json
+import os
+from typing import Any
+
+from mfschat.data.schema import Message, Role, Sample
+
+__all__ = [
+    "build_config",
+    "build_ds_config",
+    "build_training_args",
+    "cfg_get",
+    "dpo_rows",
+    "filtered_kwargs",
+    "grpo_rows",
+    "kto_rows",
+    "load_causal_lm",
+    "load_tokenizer",
+    "maybe_apply_lora",
+    "msgs_to_dicts",
+    "pack_tokenized",
+    "read_records",
+    "render_chat",
+    "require_cuda",
+    "rm_rows",
+    "samples_from_records",
+    "section",
+    "tokenize_sft_example",
+]
+
+
+# ---------------------------------------------------------------- 配置
+def section(cfg, name: str) -> dict:
+    return dict(cfg.extra.get(name, {}) or {})
+
+
+def cfg_get(cfg, sec: str, key: str, default: Any = None) -> Any:
+    return section(cfg, sec).get(key, default)
+
+
+def require_cuda(what: str) -> None:
+    import torch
+
+    if not torch.cuda.is_available():
+        raise RuntimeError(
+            f"{what} 需要 NVIDIA GPU（CUDA），当前环境无可用 GPU。请在 GPU 机器上运行。"
+        )
+
+
+# ---------------------------------------------------------------- 数据读取
+def read_records(data_files: list[str]) -> list[dict]:
+    """读取 jsonl / json 数据文件为 record 列表."""
+    records: list[dict] = []
+    for path in data_files:
+        if not os.path.exists(path):
+            raise FileNotFoundError(f"数据文件不存在: {path}")
+        with open(path, encoding="utf-8") as f:
+            if path.endswith(".jsonl"):
+                for ln, line in enumerate(f, 1):
+                    line = line.strip()
+                    if line:
+                        try:
+                            records.append(json.loads(line))
+                        except json.JSONDecodeError as e:
+                            raise ValueError(f"{path}:{ln} JSON 解析失败: {e}") from e
+            else:
+                data = json.load(f)
+                if isinstance(data, dict) and "data" in data:
+                    data = data["data"]
+                records.extend(data)
+    if not records:
+        raise ValueError("数据文件为空，未读到任何样本")
+    return records
+
+
+_SHAREGPT_ROLE = {"human": "user", "gpt": "assistant", "system": "system"}
+
+
+def _to_messages(objs: list[dict]) -> list[Message]:
+    msgs: list[Message] = []
+    for o in objs:
+        role = o.get("role", "user")
+        content = o.get("content", "")
+        if isinstance(content, list):  # openai content blocks
+            content = "".join(b.get("text", "") for b in content if isinstance(b, dict))
+        msgs.append(Message.text(Role(role), str(content)))
+    return msgs
+
+
+def samples_from_records(records: list[dict], format_hint: str = "auto") -> list[Sample]:
+    """record -> Sample IR。format_hint: auto/sharegpt/alpaca/openai_messages/
+    pretrain_text/dpo_pairwise/rm_pairwise/kto/grpo_prompts。"""
+    if format_hint == "auto":
+        keys = set(records[0].keys())
+        if "conversations" in keys:
+            format_hint = "sharegpt"
+        elif "instruction" in keys:
+            format_hint = "alpaca"
+        elif {"prompt", "chosen", "rejected"} <= keys:
+            format_hint = "dpo_pairwise"
+        elif {"prompt", "completion", "label"} <= keys:
+            format_hint = "kto"
+        elif {"chosen", "rejected"} <= keys:
+            format_hint = "rm_pairwise"
+        elif "text" in keys:
+            format_hint = "pretrain_text"
+        elif "messages" in keys:
+            format_hint = "openai_messages"
+        else:
+            raise ValueError(f"无法自动识别数据格式，record keys={sorted(keys)}")
+
+    samples: list[Sample] = []
+    for r in records:
+        meta = {
+            k: v
+            for k, v in r.items()
+            if k
+            not in (
+                "conversations",
+                "messages",
+                "instruction",
+                "input",
+                "output",
+                "text",
+                "prompt",
+                "chosen",
+                "rejected",
+                "completion",
+                "label",
+            )
+        }
+        if format_hint == "sharegpt":
+            msgs = [
+                Message.text(
+                    Role(_SHAREGPT_ROLE.get(c.get("from", "human"), "user")),
+                    str(c.get("value", "")),
+                )
+                for c in r["conversations"]
+            ]
+            samples.append(Sample(messages=msgs, meta=meta))
+        elif format_hint == "alpaca":
+            user = r["instruction"] + (f"\n{r['input']}" if r.get("input") else "")
+            samples.append(
+                Sample(
+                    messages=[
+                        Message.text(Role.USER, user),
+                        Message.text(Role.ASSISTANT, r["output"]),
+                    ],
+                    meta=meta,
+                )
+            )
+        elif format_hint == "openai_messages":
+            samples.append(Sample(messages=_to_messages(r["messages"]), meta=meta))
+        elif format_hint == "pretrain_text":
+            samples.append(Sample(prompt=str(r["text"]), meta=meta))
+        elif format_hint == "dpo_pairwise":
+            samples.append(
+                Sample(
+                    prompt=str(r.get("prompt", "")),
+                    chosen=_to_messages(r["chosen"])
+                    if isinstance(r["chosen"], list)
+                    else [Message.text(Role.ASSISTANT, str(r["chosen"]))],
+                    rejected=_to_messages(r["rejected"])
+                    if isinstance(r["rejected"], list)
+                    else [Message.text(Role.ASSISTANT, str(r["rejected"]))],
+                    meta=meta,
+                )
+            )
+        elif format_hint == "rm_pairwise":
+            samples.append(
+                Sample(
+                    prompt=str(r.get("prompt", "")),
+                    chosen=[Message.text(Role.ASSISTANT, str(r["chosen"]))],
+                    rejected=[Message.text(Role.ASSISTANT, str(r["rejected"]))],
+                    meta=meta,
+                )
+            )
+        elif format_hint == "kto":
+            side = [Message.text(Role.ASSISTANT, str(r["completion"]))]
+            s = Sample(
+                prompt=str(r.get("prompt", "")),
+                chosen=side if r["label"] else [],
+                rejected=[] if r["label"] else side,
+                meta=meta,
+            )
+            s.meta["label"] = bool(r["label"])
+            samples.append(s)
+        elif format_hint == "grpo_prompts":
+            msgs = _to_messages(r["messages"]) if "messages" in r else []
+            samples.append(Sample(messages=msgs, prompt=r.get("prompt"), meta=meta))
+        else:
+            raise ValueError(f"未知数据格式: {format_hint}")
+    return samples
+
+
+def msgs_to_dicts(messages: list[Message]) -> list[dict]:
+    return [{"role": m.role.value, "content": m.text_only()} for m in messages]
+
+
+def render_chat(msg_dicts: list[dict], tokenizer=None, add_generation_prompt: bool = False) -> str:
+    """用 tokenizer chat template 渲染；无模板时降级为简单拼接."""
+    if tokenizer is not None and getattr(tokenizer, "chat_template", None):
+        try:
+            return tokenizer.apply_chat_template(
+                msg_dicts, tokenize=False, add_generation_prompt=add_generation_prompt
+            )
+        except Exception:
+            pass
+    lines = [f"<{m['role']}>: {m['content']}" for m in msg_dicts]
+    if add_generation_prompt:
+        lines.append("<assistant>:")
+    return "\n".join(lines)
+
+
+# ---------------------------------------------------------------- SFT tokenize（含 labels mask）
+def tokenize_sft_example(msg_dicts: list[dict], tokenizer, max_length: int) -> dict | None:
+    """tokenize 单条多轮对话；非 assistant token 的 labels 置 -100.
+
+    精确切分法：逐轮累积渲染，cur[len(prev):] 即本轮新增 token，
+    与模板实现无关。
+    """
+    input_ids: list[int] = []
+    labels: list[int] = []
+    try:
+        for i, m in enumerate(msg_dicts):
+            cur = tokenizer.apply_chat_template(
+                msg_dicts[: i + 1], tokenize=True, add_generation_prompt=False
+            )
+            prev = (
+                tokenizer.apply_chat_template(
+                    msg_dicts[:i], tokenize=True, add_generation_prompt=False
+                )
+                if i
+                else []
+            )
+            chunk = cur[len(prev) :]
+            if not chunk:
+                continue
+            input_ids.extend(chunk)
+            labels.extend([-100] * len(chunk) if m["role"] != "assistant" else chunk)
+    except Exception:
+        # 无 chat template 的降级：整体按 assistant 处理
+        text = render_chat(msg_dicts, None)
+        input_ids = tokenizer(text, truncation=True, max_length=max_length)["input_ids"]
+        labels = list(input_ids)
+        return {"input_ids": input_ids, "attention_mask": [1] * len(input_ids), "labels": labels}
+    if not input_ids:
+        return None
+    if len(input_ids) > max_length:  # 截尾
+        input_ids = input_ids[:max_length]
+        labels = labels[:max_length]
+    return {"input_ids": input_ids, "attention_mask": [1] * len(input_ids), "labels": labels}
+
+
+def pack_tokenized(examples: list[dict], max_length: int) -> list[dict]:
+    """朴素 packing：把 token 流拼接到 max_length 块（块间加 eos 由调用方保证）."""
+    packed, cur_ids, cur_labels = [], [], []
+    for ex in examples:
+        ids, lbs = ex["input_ids"], ex["labels"]
+        if len(cur_ids) + len(ids) > max_length and cur_ids:
+            packed.append(
+                {"input_ids": cur_ids, "attention_mask": [1] * len(cur_ids), "labels": cur_labels}
+            )
+            cur_ids, cur_labels = [], []
+        cur_ids.extend(ids)
+        cur_labels.extend(lbs if lbs else [-100] * len(ids))
+    if cur_ids:
+        packed.append(
+            {"input_ids": cur_ids, "attention_mask": [1] * len(cur_ids), "labels": cur_labels}
+        )
+    return packed
+
+
+# ---------------------------------------------------------------- 模型加载
+def _resolve_dtype(dtype_str: str):
+    import torch
+
+    mapping = {"float32": torch.float32, "float16": torch.float16, "bfloat16": torch.bfloat16}
+    dt = mapping.get(dtype_str, torch.bfloat16)
+    if not torch.cuda.is_available() and dt in (torch.float16, torch.bfloat16):
+        # CPU 上半精度不可用/极慢，降级 float32 并明示
+        print(f"[mfschat] 无 GPU，dtype {dtype_str} 降级为 float32（CPU 训练）")
+        return torch.float32
+    return dt
+
+
+def load_tokenizer(model_id: str, model_cfg: dict):
+    from transformers import AutoTokenizer
+
+    tok = AutoTokenizer.from_pretrained(
+        model_id, trust_remote_code=model_cfg.get("trust_remote_code", True)
+    )
+    if tok.pad_token is None:
+        tok.pad_token = tok.eos_token
+    tok.truncation_side = "left"
+    return tok
+
+
+def load_causal_lm(model_id: str, model_cfg: dict):
+    """加载 causal LM；attn_implementation 自动降级：指定值 -> sdpa -> eager."""
+    from transformers import AutoModelForCausalLM
+
+    dtype = _resolve_dtype(model_cfg.get("dtype", "bfloat16"))
+    attn = model_cfg.get("attn_implementation", "auto")
+    attn = None if attn in (None, "auto") else attn
+    base = dict(
+        trust_remote_code=model_cfg.get("trust_remote_code", True),
+        torch_dtype=dtype,
+        low_cpu_mem_usage=True,
+    )
+    tried = []
+    for cand in ([attn] if attn else []) + ["sdpa", "eager"]:
+        if cand in tried:
+            continue
+        tried.append(cand)
+        try:
+            kw = dict(base)
+            if cand:
+                kw["attn_implementation"] = cand
+            return AutoModelForCausalLM.from_pretrained(model_id, **kw)
+        except Exception as e:  # noqa: BLE001 - 降级链需要兜底
+            print(f"[mfschat] attn_implementation={cand} 加载失败，尝试降级: {str(e)[:160]}")
+    raise RuntimeError("模型加载失败，sdpa/eager 均不可用")
+
+
+def maybe_apply_lora(model, cfg):
+    """按 lora.finetuning_type 挂 adapter.
+
+    调用契约（mfschat.train.lora 由另一 agent 并行开发）：
+        init_adapter(model, lora_cfg: dict) -> model
+        lora_cfg 即 cfg.extra["lora"] 原样透传。
+    """
+    lora_cfg = section(cfg, "lora")
+    ft = lora_cfg.get("finetuning_type", "full") or "full"
+    if ft == "full":
+        return model
+    try:
+        from mfschat.train.lora import init_adapter
+    except ImportError as e:
+        raise RuntimeError(
+            "mfschat.train.lora 模块尚未就绪（并行开发中），finetuning_type=full 可直接全参训练"
+        ) from e
+    return init_adapter(model, lora_cfg)
+
+
+# ---------------------------------------------------------------- 训练参数
+def build_ds_config(parallel_cfg: dict, dtype_str: str) -> dict | None:
+    """DeepSpeed ZeRO 配置；非 deepspeed backend 返回 None."""
+    if parallel_cfg.get("backend", "deepspeed") != "deepspeed":
+        return None
+    zero_stage = parallel_cfg.get("zero_stage", 2)
+    ds: dict[str, Any] = {"zero_optimization": {"stage": zero_stage}}
+    if parallel_cfg.get("cpu_offload"):
+        ds["zero_optimization"]["offload_optimizer"] = {"device": "cpu"}
+        ds["zero_optimization"]["offload_param"] = {"device": "cpu"}
+    if dtype_str == "bfloat16":
+        ds["bf16"] = {"enabled": True}
+    elif dtype_str == "float16":
+        ds["fp16"] = {"enabled": True}
+    if "gradient_clipping" in parallel_cfg:
+        ds["gradient_clipping"] = parallel_cfg["gradient_clipping"]
+    return ds
+
+
+def filtered_kwargs(cls, kwargs: dict) -> dict:
+    """按目标类 __init__ 签名过滤 kwargs（版本兼容）。"""
+    try:
+        params = inspect.signature(cls.__init__).parameters
+    except (TypeError, ValueError):
+        return dict(kwargs)
+    return {k: v for k, v in kwargs.items() if k in params}
+
+
+def build_config(cls, kwargs: dict, label: str):
+    """签名过滤构造配置类；被丢弃的键打印告警（防静默误配）。"""
+    kept = filtered_kwargs(cls, kwargs)
+    dropped = [k for k in kwargs if k not in kept]
+    if dropped:
+        print(f"[mfschat] {label}: 当前版本不支持以下参数，已忽略: {dropped}")
+    return cls(**kept)
+
+
+def build_training_args(cfg, train_cfg: dict, **overrides):
+    """构造 transformers.TrainingArguments（签名过滤，版本兼容）。"""
+    import torch
+    from transformers import TrainingArguments
+
+    model_cfg = section(cfg, "model")
+    dtype_str = model_cfg.get("dtype", "bfloat16")
+    use_bf16 = dtype_str == "bfloat16" and torch.cuda.is_available()
+    use_fp16 = dtype_str == "float16" and torch.cuda.is_available()
+    parallel_cfg = section(cfg, "parallel")
+    ds_config = build_ds_config(parallel_cfg, dtype_str)
+    if ds_config and not torch.cuda.is_available():
+        raise RuntimeError(
+            "DeepSpeed ZeRO 需要 GPU，当前无 CUDA；"
+            "请在 GPU 机器运行，或 parallel.backend 改为 none/fsdp2。"
+        )
+    report_to = train_cfg.get("report_to", "none")
+    if isinstance(report_to, str):
+        report_to = [report_to] if report_to != "none" else []
+    kwargs = dict(
+        output_dir=cfg.output_dir,
+        learning_rate=train_cfg.get("lr", 2e-5),
+        num_train_epochs=train_cfg.get("epochs", 1),
+        per_device_train_batch_size=train_cfg.get("batch_size", 1),
+        gradient_accumulation_steps=train_cfg.get("grad_accum", 1),
+        warmup_ratio=train_cfg.get("warmup_ratio", 0.03),
+        logging_steps=train_cfg.get("logging_steps", 10),
+        save_steps=train_cfg.get("save_steps", 500),
+        save_total_limit=train_cfg.get("save_total_limit", 3),
+        seed=train_cfg.get("seed", 42),
+        report_to=report_to,
+        bf16=use_bf16,
+        fp16=use_fp16,
+        gradient_checkpointing=train_cfg.get("gradient_checkpointing", False),
+        max_steps=train_cfg.get("max_steps", -1),
+        dataloader_num_workers=train_cfg.get("dataloader_num_workers", 0),
+    )
+    if ds_config:
+        kwargs["deepspeed"] = ds_config
+    kwargs.update(overrides)
+    return TrainingArguments(**filtered_kwargs(TrainingArguments, kwargs))
+
+
+# ---------------------------------------------------------------- 各 stage 行格式
+def dpo_rows(samples: list[Sample], tokenizer) -> list[dict]:
+    rows = []
+    for s in samples:
+        if not s.chosen or not s.rejected:
+            continue
+        prompt = s.prompt or render_chat(msgs_to_dicts(s.messages), tokenizer, True)
+        rows.append(
+            {
+                "prompt": prompt,
+                "chosen": "".join(m.text_only() for m in s.chosen).strip(),
+                "rejected": "".join(m.text_only() for m in s.rejected).strip(),
+            }
+        )
+    return rows
+
+
+def rm_rows(samples: list[Sample], tokenizer) -> list[dict]:
+    rows = []
+    for s in samples:
+        if not s.chosen or not s.rejected:
+            continue
+        rows.append(
+            {
+                "prompt": s.prompt or render_chat(msgs_to_dicts(s.messages), tokenizer, True),
+                "chosen": "".join(m.text_only() for m in s.chosen).strip(),
+                "rejected": "".join(m.text_only() for m in s.rejected).strip(),
+            }
+        )
+    return rows
+
+
+def kto_rows(samples: list[Sample], tokenizer) -> list[dict]:
+    rows = []
+    for s in samples:
+        prompt = s.prompt or render_chat(msgs_to_dicts(s.messages), tokenizer, True)
+        for msgs, label in ((s.chosen, True), (s.rejected, False)):
+            if not msgs:
+                continue
+            rows.append(
+                {
+                    "prompt": prompt,
+                    "completion": "".join(m.text_only() for m in msgs).strip(),
+                    "label": label,
+                }
+            )
+    return rows
+
+
+def grpo_rows(samples: list[Sample], tokenizer) -> list[dict]:
+    """GRPO 行：prompt + 透传 meta（如 answer/answers）给 reward 函数作 kwargs."""
+    rows = []
+    for s in samples:
+        prompt = s.prompt or render_chat(msgs_to_dicts(s.messages), tokenizer, True)
+        if not prompt.strip():
+            continue
+        row = {"prompt": prompt}
+        for k in ("answer", "answers", "task", "difficulty"):
+            if k in s.meta:
+                row[k] = s.meta[k]
+        rows.append(row)
+    return rows

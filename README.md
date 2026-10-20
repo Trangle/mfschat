@@ -38,7 +38,8 @@ mfschat data flywheel --eval outputs/eval.jsonl --output data/badcase.jsonl
 - **并行**：DeepSpeed ZeRO-1/2/3（+offload/ZeRO++）、FSDP2、Ulysses 序列并行、Megatron 桥接（4D/5D）
 - **部署**：hf / vllm / sglang 引擎门面，OpenAI 兼容 API，离线批量推理（`mfschat infer`），零 token 决策（`mfschat decide`，choice/noul/score），GGUF / AWQ / GPTQ / bnb-4bit 导出，model soup 合并
 - **评测**：本地问答集打分、检索评估（Recall@K/NDCG/MRR）、lm-eval、LightEval；eval 结果进 Gradio
-- **向量**：embed stage 双塔对比训练（InfoNCE + Matryoshka + 难负例），`mfschat embed` 向量导出
+- **向量**：embed stage 文本双塔（InfoNCE + Matryoshka + 难负例）、embed_mm 多模态双塔（图文/音文 CLIP 式对称 InfoNCE），`mfschat embed` 向量导出
+- **决策**：System One 范式——`mfschat decide` 零 token 决策接口 + decision stage 决策微调（决策 SFT / 决策 DPO）
 - **页面**：Gradio 训练/评测/推理/导出四 tab
 - **容错**：`train.resume: auto` 断点续训
 

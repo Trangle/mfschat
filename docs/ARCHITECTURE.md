@@ -10,7 +10,7 @@ mfschat/
 │   ├── samples/           ③ 样本管理：入库 / 去重 / 过滤 / 混合 / 采样 / manifest
 │   └── rewards/           ④ reward 计算层：规则 / RM / verifier / 远端（与 trainer 解耦）
 ├── train/
-│   ├── stages/            算法 stage：pt / sft / dpo / orpo / simpo / rm / grpo / rloo / kto / opd / mopd / embed
+│   ├── stages/            算法 stage：pt / sft / dpo / orpo / simpo / rm / grpo / rloo / kto / opd / mopd / embed / embed_mm / decision
 │   ├── parallel/          并行策略：deepspeed ZeRO / FSDP2 / Ulysses SP / Megatron 桥接
 │   ├── args.py            超参 dataclass（YAML/CLI 同源）
 │   ├── lora.py            LoRA 装配（finetuning_type 分流，unsloth 可选）

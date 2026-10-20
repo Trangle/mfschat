@@ -56,3 +56,45 @@ def test_decide_softmax():
     assert all(abs(p - 1 / 3) < 1e-9 for p in ps)
     ps2 = softmax([10.0, 0.0])
     assert ps2[0] > 0.99
+
+
+def test_clip_loss_symmetric():
+    from mfschat.train.mm_embed_model import clip_loss
+
+    a = torch.eye(4)
+    b = torch.eye(4)
+    loss = clip_loss(a, b, temperature=0.05)
+    assert loss.item() < 0.1
+    # 对称性
+    assert abs(clip_loss(a, b, 0.05).item() - clip_loss(b, a, 0.05).item()) < 1e-6
+
+
+def test_question_options():
+    from mfschat.train.stages.decision import question_options
+
+    opts, t, r = question_options(
+        {"name": "x", "type": "choice", "options": [" a", " b"], "answer": " b", "rejected": " a"}
+    )
+    assert opts == [" a", " b"] and t == 1 and r == 0
+    opts, t, _ = question_options({"name": "y", "type": "noul", "answer": True})
+    assert t == 0
+    opts, t, _ = question_options({"name": "z", "type": "score", "scale": [1, 2, 3], "answer": 2})
+    assert opts == [" 1", " 2", " 3"] and t == 1
+
+
+def test_decision_items():
+    from mfschat.data.schema import Sample
+    from mfschat.train.stages.decision import decision_items
+
+    s = Sample(
+        prompt="ctx",
+        meta={
+            "questions": [
+                {"name": "n", "type": "choice", "options": [" a", " b"], "answer": " a"},
+                {"name": "skip", "type": "choice", "options": [" a"]},  # 无 answer 跳过
+            ]
+        },
+    )
+    items = decision_items([s])
+    assert len(items) == 1 and items[0]["target"] == 0
+    assert items[0]["context"] == "ctx\nn: "

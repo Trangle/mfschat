@@ -138,6 +138,10 @@ def samples_from_records(records: list[dict], format_hint: str = "auto") -> list
             format_hint = "rm_pairwise"
         elif {"query", "positive"} <= keys:
             format_hint = "embedding_triplet"
+        elif ("image" in keys or "audio" in keys) and "text" in keys:
+            format_hint = "mm_pair"
+        elif {"state", "questions"} <= keys:
+            format_hint = "decision"
         elif "text" in keys:
             format_hint = "pretrain_text"
         elif "messages" in keys:
@@ -229,6 +233,23 @@ def samples_from_records(records: list[dict], format_hint: str = "auto") -> list
             m = dict(meta)
             m["negatives"] = [str(n) for n in negs]
             samples.append(Sample(prompt=str(r["query"]), completion=str(r["positive"]), meta=m))
+        elif format_hint == "mm_pair":
+            present = [mm for mm in ("image", "audio", "text") if r.get(mm)]
+            m = dict(meta)
+            m["pair"] = present
+            m["refs"] = {mm: r[mm] for mm in present}
+            s = Sample(meta=m)
+            if "image" in present:
+                s.images = [r["image"]]
+            if "audio" in present:
+                s.audios = [r["audio"]]
+            if "text" in present:
+                s.completion = str(r["text"])
+            samples.append(s)
+        elif format_hint == "decision":
+            m = dict(meta)
+            m["questions"] = r["questions"]
+            samples.append(Sample(prompt=str(r["state"]), meta=m))
         else:
             raise ValueError(f"未知数据格式: {format_hint}")
     return samples

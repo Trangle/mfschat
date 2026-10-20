@@ -1,0 +1,23 @@
+# System One 决策微调（决策 SFT + 决策 DPO）
+# 数据格式 decision：{"state", "questions": [{name, type, options, answer, rejected?}]}
+# 用法：mfschat train --config examples/decision.yaml
+stage: decision
+
+model:
+  model_name_or_path: Qwen/Qwen2.5-7B-Instruct
+  dtype: bfloat16
+
+data:
+  data_files: ["data/decisions.jsonl"]
+  format: decision
+  max_length: 2048
+
+decision:
+  beta: 0.1
+
+train:
+  lr: 1.0e-6
+  epochs: 1
+  batch_size: 4
+  grad_accum: 4
+  output_dir: outputs/decision

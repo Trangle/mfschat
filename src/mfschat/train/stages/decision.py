@@ -1,0 +1,202 @@
+"""Decision 训练：System One 决策微调（决策 SFT + 决策 DPO）。
+
+数据格式 decision：{"state", "questions": [{name, type, options/scale,
+answer, rejected?}]}。每道题展开为一组选项序列，用因果 LM 的续写
+logprob 打分（与 serve.decide 完全同一打分方式）：
+- SFT loss：选项 logprob 的交叉熵（目标=正确选项）
+- DPO loss：-log σ(β·(lp_chosen - lp_rejected))，question 带 rejected 时生效
+配置段 decision: {beta: 0.1}。
+"""
+
+from __future__ import annotations
+
+from ._common import (
+    build_training_args,
+    load_causal_lm,
+    load_tokenizer,
+    maybe_apply_lora,
+    maybe_muon_optimizers,
+    read_records,
+    samples_from_records,
+    section,
+    train_with_resume,
+)
+from .base import StageConfig, register_stage
+
+
+def question_options(q: dict) -> tuple[list[str], int | None, int | None]:
+    """question -> (options, target_idx, rejected_idx)。
+
+    - choice: options 原样；answer 可为选项文本或下标
+    - noul:   options = [yes, no]；answer 为 bool
+    - score:  options = [" v" for v in scale]；answer 为量表值
+    """
+    qtype = q.get("type", "choice")
+    if qtype == "choice":
+        options = [str(o) for o in q["options"]]
+    elif qtype == "noul":
+        options = [str(q.get("yes", " Yes")), str(q.get("no", " No"))]
+    elif qtype == "score":
+        options = [f" {v}" for v in q.get("scale", [1, 2, 3, 4, 5])]
+    else:
+        raise ValueError(f"未知 question type: {qtype!r}")
+
+    target = None
+    ans = q.get("answer")
+    if ans is not None:
+        if qtype == "noul":
+            target = 0 if bool(ans) else 1
+        elif qtype == "score":
+            # score 的整数答案是量表值，不是下标
+            text = f" {ans}"
+            if text in options:
+                target = options.index(text)
+        elif isinstance(ans, int) and not isinstance(ans, bool) and 0 <= ans < len(options):
+            target = ans
+        else:
+            text = str(ans)
+            if text in options:
+                target = options.index(text)
+    rejected = None
+    rej = q.get("rejected")
+    if rej is not None:
+        text = str(rej) if qtype != "score" else f" {rej}"
+        if text in options:
+            rejected = options.index(text)
+    return options, target, rejected
+
+
+def decision_items(samples) -> list[dict]:
+    """Sample 列表 -> 训练项 [{context, options, target, rejected}]。"""
+    items = []
+    for s in samples:
+        state = s.prompt or ""
+        for q in s.meta.get("questions") or []:
+            options, target, rejected = question_options(q)
+            if target is None:
+                continue
+            suffix = q.get("prompt", f"\n{q['name']}: ")
+            items.append(
+                {
+                    "context": state + suffix,
+                    "options": options,
+                    "target": target,
+                    "rejected": rejected,
+                }
+            )
+    return items
+
+
+@register_stage("decision")
+def run(cfg: StageConfig) -> None:
+    import torch
+    import torch.nn.functional as F
+    from torch.utils.data import Dataset as TorchDataset
+    from transformers import Trainer
+
+    data_cfg = section(cfg, "data")
+    train_cfg = section(cfg, "train")
+    dec_cfg = section(cfg, "decision")
+    beta = float(dec_cfg.get("beta", 0.1))
+
+    records = read_records(cfg.data_files)
+    samples = samples_from_records(records, data_cfg.get("format"))
+    items = decision_items(samples)
+    if not items:
+        raise ValueError("无有效决策样本（questions 需带 answer）")
+    print(f"[mfschat][decision] 决策题数: {len(items)}，beta={beta}")
+
+    tokenizer = load_tokenizer(cfg.model_name_or_path, section(cfg, "model"))
+    if tokenizer.pad_token is None:
+        tokenizer.pad_token = tokenizer.eos_token
+
+    # 每项展开为 len(options) 条序列：full = context + option
+    feats = []
+    for it in items:
+        ctx_ids = tokenizer(it["context"], add_special_tokens=True)["input_ids"]
+        seqs = []
+        for opt in it["options"]:
+            full = tokenizer(it["context"] + opt, add_special_tokens=True)["input_ids"]
+            if full[: len(ctx_ids)] != ctx_ids:
+                full = ctx_ids + tokenizer(opt, add_special_tokens=False)["input_ids"]
+            seqs.append({"input_ids": full, "opt_len": max(1, len(full) - len(ctx_ids))})
+        feats.append({"seqs": seqs, "target": it["target"], "rejected": it["rejected"]})
+
+    def collator(batch: list[dict]) -> dict:
+        flat, groups = [], []
+        for b in batch:
+            groups.append((len(flat), len(b["seqs"]), b["target"], b["rejected"]))
+            flat.extend(b["seqs"])
+        maxlen = max(len(s["input_ids"]) for s in flat)
+        pad_id = tokenizer.pad_token_id
+        input_ids, attn = [], []
+        for s in flat:
+            ids = s["input_ids"]
+            input_ids.append([pad_id] * (maxlen - len(ids)) + ids)
+            attn.append([0] * (maxlen - len(ids)) + [1] * len(ids))
+        return {
+            "input_ids": torch.tensor(input_ids, dtype=torch.long),
+            "attention_mask": torch.tensor(attn, dtype=torch.long),
+            "opt_lens": torch.tensor([s["opt_len"] for s in flat], dtype=torch.long),
+            "seq_lens": torch.tensor([len(s["input_ids"]) for s in flat], dtype=torch.long),
+            "groups": groups,
+        }
+
+    class _DS(TorchDataset):
+        def __len__(self):
+            return len(feats)
+
+        def __getitem__(self, i):
+            return feats[i]
+
+    model = load_causal_lm(cfg.model_name_or_path, section(cfg, "model"), section(cfg, "parallel"))
+    model = maybe_apply_lora(model, cfg)
+    args = build_training_args(cfg, train_cfg)
+    args.remove_unused_columns = False
+
+    class DecisionTrainer(Trainer):
+        def compute_loss(self, model, inputs, return_outputs=False, **kw):  # noqa: ANN001
+            groups = inputs.pop("groups")
+            opt_lens = inputs.pop("opt_lens")
+            seq_lens = inputs.pop("seq_lens")
+            out = model(input_ids=inputs["input_ids"], attention_mask=inputs["attention_mask"])
+            logp = torch.log_softmax(out.logits.float(), dim=-1)
+            maxlen = inputs["input_ids"].size(1)
+            # 每条序列的续写 logprob 之和
+            seq_lp = []
+            for i in range(inputs["input_ids"].size(0)):
+                start = maxlen - int(seq_lens[i])
+                total = None
+                ids = inputs["input_ids"][i]
+                for j in range(int(seq_lens[i]) - int(opt_lens[i]), int(seq_lens[i])):
+                    pos = start + j - 1
+                    term = logp[i, pos, ids[start + j]]
+                    total = term if total is None else total + term
+                seq_lp.append(total)
+            seq_lp_t = torch.stack(seq_lp)
+            losses = []
+            for gstart, gcount, target, rejected in groups:
+                lp = seq_lp_t[gstart : gstart + gcount]
+                if rejected is not None:
+                    losses.append(-F.logsigmoid(beta * (lp[target] - lp[rejected])))
+                else:
+                    losses.append(
+                        F.cross_entropy(lp.unsqueeze(0), torch.tensor([target], device=lp.device))
+                    )
+            loss = torch.stack(losses).mean()
+            return (loss, None) if return_outputs else loss
+
+    trainer = DecisionTrainer(
+        model=model,
+        args=args,
+        train_dataset=_DS(),
+        data_collator=collator,
+        **maybe_muon_optimizers(model, train_cfg),
+    )
+    train_with_resume(trainer, cfg, train_cfg)
+    trainer.save_model(cfg.output_dir)
+    tokenizer.save_pretrained(cfg.output_dir)
+    print(f"[mfschat][decision] 完成，模型已保存到 {cfg.output_dir}")
+
+
+__all__ = ["decision_items", "question_options", "run"]

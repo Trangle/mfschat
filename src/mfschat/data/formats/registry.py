@@ -76,6 +76,8 @@ def detect_format(obj: Any) -> str:
         return "sharegpt"
     if "chosen" in keys and "rejected" in keys:
         return "dpo_pairwise"
+    if "query" in keys and "positive" in keys:
+        return "embedding_triplet"
     if "messages" in keys:
         return "openai_messages"
     if "instruction" in keys:

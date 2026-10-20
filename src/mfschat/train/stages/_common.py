@@ -136,6 +136,8 @@ def samples_from_records(records: list[dict], format_hint: str = "auto") -> list
             format_hint = "kto"
         elif {"chosen", "rejected"} <= keys:
             format_hint = "rm_pairwise"
+        elif {"query", "positive"} <= keys:
+            format_hint = "embedding_triplet"
         elif "text" in keys:
             format_hint = "pretrain_text"
         elif "messages" in keys:
@@ -222,6 +224,11 @@ def samples_from_records(records: list[dict], format_hint: str = "auto") -> list
         elif format_hint == "grpo_prompts":
             msgs = _to_messages(r["messages"]) if "messages" in r else []
             samples.append(Sample(messages=msgs, prompt=r.get("prompt"), meta=meta))
+        elif format_hint == "embedding_triplet":
+            negs = r.get("negatives") or ([r["negative"]] if r.get("negative") else [])
+            m = dict(meta)
+            m["negatives"] = [str(n) for n in negs]
+            samples.append(Sample(prompt=str(r["query"]), completion=str(r["positive"]), meta=m))
         else:
             raise ValueError(f"未知数据格式: {format_hint}")
     return samples

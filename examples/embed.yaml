@@ -1,0 +1,26 @@
+# 文本向量训练（双塔 InfoNCE + Matryoshka + 难负例）
+# 数据格式 embedding_triplet：{"query", "positive", "negatives": [...]}
+# 用法：mfschat train --config examples/embed.yaml
+stage: embed
+
+model:
+  model_name_or_path: BAAI/bge-small-zh-v1.5
+  dtype: float32
+
+data:
+  data_files: ["data/embed_train.jsonl"]
+  format: embedding_triplet
+  max_length: 512
+
+embed:
+  pooling: mean          # mean / cls / last_token
+  temperature: 0.05
+  matryoshka_dims: [64, 128, 384]   # 可选；去掉则普通 InfoNCE
+  # projection_dim: 256  # 可选投影维度
+
+train:
+  lr: 2.0e-5
+  epochs: 2
+  batch_size: 32
+  grad_accum: 1
+  output_dir: outputs/embed

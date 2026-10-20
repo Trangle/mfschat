@@ -189,3 +189,30 @@ def pretrain_text_to_samples(obj: Any, *, row_no: int | None = None) -> list[Sam
     if not text.strip():
         raise _err(row_no, "pretrain_text got empty text")
     return [Sample(prompt=None, completion=text, meta={"format": "pretrain_text"})]
+
+
+# ------------------------------------------------------------- embedding_triplet
+@register_format("embedding_triplet")
+def embedding_triplet_to_samples(obj: Any, *, row_no: int | None = None) -> list[Sample]:
+    """向量训练三元组：{"query", "positive", "negative"|"negatives": [...]}.
+
+    query -> Sample.prompt，positive -> Sample.completion，
+    negatives -> meta["negatives"]（难负例，可空）。
+    """
+    if not isinstance(obj, dict) or "query" not in obj or "positive" not in obj:
+        raise _err(row_no, "embedding_triplet needs {'query', 'positive'}")
+    query, positive = obj["query"], obj["positive"]
+    if not isinstance(query, str) or not isinstance(positive, str):
+        raise _err(row_no, "embedding_triplet query/positive must be str")
+    negs: list[str] = []
+    if isinstance(obj.get("negatives"), list):
+        negs = [n for n in obj["negatives"] if isinstance(n, str)]
+    elif isinstance(obj.get("negative"), str):
+        negs = [obj["negative"]]
+    return [
+        Sample(
+            prompt=query,
+            completion=positive,
+            meta={"format": "embedding_triplet", "negatives": negs},
+        )
+    ]

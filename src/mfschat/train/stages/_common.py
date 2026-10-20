@@ -54,7 +54,18 @@ __all__ = [
 
 # ---------------------------------------------------------------- 配置
 def section(cfg, name: str) -> dict:
-    return dict(cfg.extra.get(name, {}) or {})
+    """取配置段为 dict。
+
+    build_stage_config 把已知段（model/data/lora/train/rl/parallel）存为
+    Args dataclass 实例，stage 私有段（dpo/grpo/...）存为原生 dict；
+    这里统一转 dict（dataclass -> asdict）。
+    """
+    import dataclasses
+
+    v = cfg.extra.get(name, {}) or {}
+    if dataclasses.is_dataclass(v) and not isinstance(v, type):
+        return dataclasses.asdict(v)
+    return dict(v)
 
 
 def cfg_get(cfg, sec: str, key: str, default: Any = None) -> Any:
@@ -439,7 +450,9 @@ def maybe_apply_lora(model, cfg):
         raise RuntimeError(
             "mfschat.train.lora 模块尚未就绪（并行开发中），finetuning_type=full 可直接全参训练"
         ) from e
-    return init_adapter(model, lora_cfg)
+    # init_adapter 返回 (model, peft_config)；这里只需要 model
+    out = init_adapter(model, lora_cfg)
+    return out[0] if isinstance(out, tuple) else out
 
 
 def maybe_muon_optimizers(model, train_cfg: dict) -> dict:

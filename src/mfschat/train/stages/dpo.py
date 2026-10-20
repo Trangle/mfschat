@@ -38,15 +38,19 @@ from ._common import (
 )
 from .base import StageConfig, register_stage
 
+try:
+    from transformers import TrainerCallback as _TrainerCallback
+except Exception:  # 无 transformers 的环境（如纯逻辑单测）退回 object
+    _TrainerCallback = object  # type: ignore[assignment,misc]
 
-class SyncRefModelCallback:
+
+class SyncRefModelCallback(_TrainerCallback):
     """定时同步 policy -> ref model 权重.
 
     用法：cb = SyncRefModelCallback(sync_steps=500);
          trainer.add_callback(cb); cb.bind(trainer.model, trainer.ref_model, zero_stage)
-    为避免对 transformers 版本强耦合，不继承 TrainerCallback，
-    而是实现 on_step_end 回调协议（Trainer.add_callback 接受任意含
-    on_* 方法的对象）。
+    transformers 5.x 的 CallbackHandler 会直接调全部 on_* 事件方法，
+    必须继承 TrainerCallback（自带 no-op 实现），鸭子类型对象会 AttributeError。
     """
 
     def __init__(self, sync_steps: int = 500):
@@ -130,7 +134,7 @@ def run(cfg: StageConfig) -> None:
         num_train_epochs=base_args.num_train_epochs,
         per_device_train_batch_size=base_args.per_device_train_batch_size,
         gradient_accumulation_steps=base_args.gradient_accumulation_steps,
-        warmup_ratio=base_args.warmup_ratio,
+        warmup_ratio=getattr(base_args, "warmup_ratio", 0.0),
         logging_steps=base_args.logging_steps,
         save_steps=base_args.save_steps,
         save_total_limit=base_args.save_total_limit,

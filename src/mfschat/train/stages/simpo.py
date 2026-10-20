@@ -28,7 +28,7 @@ from .base import StageConfig, register_stage
 @register_stage("simpo")
 def run(cfg: StageConfig) -> None:
     from torch.utils.data import Dataset as TorchDataset
-    from transformers import Trainer, TrainingArguments
+    from transformers import Trainer
 
     data_cfg = section(cfg, "data")
     model_cfg = section(cfg, "model")
@@ -60,24 +60,10 @@ def run(cfg: StageConfig) -> None:
     model = maybe_apply_lora(model, cfg)
     base_args = build_training_args(cfg, train_cfg)
 
-    args = TrainingArguments(
-        output_dir=base_args.output_dir,
-        learning_rate=base_args.learning_rate,
-        num_train_epochs=base_args.num_train_epochs,
-        per_device_train_batch_size=base_args.per_device_train_batch_size,
-        gradient_accumulation_steps=base_args.gradient_accumulation_steps,
-        warmup_ratio=base_args.warmup_ratio,
-        logging_steps=base_args.logging_steps,
-        save_steps=base_args.save_steps,
-        save_total_limit=base_args.save_total_limit,
-        seed=base_args.seed,
-        report_to=base_args.report_to,
-        bf16=base_args.bf16,
-        fp16=base_args.fp16,
-        gradient_checkpointing=base_args.gradient_checkpointing,
-        deepspeed=base_args.deepspeed,
-        remove_unused_columns=False,
-    )
+    # transformers 5.x 起 TrainingArguments 无 warmup_ratio 等旧字段，
+    # 不再逐字段重建，直接复用 build_training_args 的结果。
+    args = base_args
+    args.remove_unused_columns = False
 
     class _ListDataset(TorchDataset):
         def __init__(self, feats):

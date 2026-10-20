@@ -173,7 +173,7 @@ def run(cfg: StageConfig) -> None:
         num_train_epochs=base_args.num_train_epochs,
         per_device_train_batch_size=base_args.per_device_train_batch_size,
         gradient_accumulation_steps=base_args.gradient_accumulation_steps,
-        warmup_ratio=base_args.warmup_ratio,
+        warmup_ratio=getattr(base_args, "warmup_ratio", 0.0),
         logging_steps=base_args.logging_steps,
         save_steps=base_args.save_steps,
         save_total_limit=base_args.save_total_limit,

@@ -78,6 +78,8 @@ def detect_format(obj: Any) -> str:
         return "dpo_pairwise"
     if "query" in keys and "positive" in keys:
         return "embedding_triplet"
+    if ("image" in keys or "audio" in keys) and "text" in keys:
+        return "mm_pair"
     if "messages" in keys:
         return "openai_messages"
     if "instruction" in keys:

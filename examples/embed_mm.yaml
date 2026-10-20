@@ -1,0 +1,27 @@
+# 多模态向量训练（CLIP 式双塔对称 InfoNCE）
+# 数据格式 mm_pair：{"image": "a.jpg", "text": "一只猫"}（或 audio/text、image/audio）
+# 用法：mfschat train --config examples/embed_mm.yaml
+stage: embed_mm
+
+model:
+  model_name_or_path: BAAI/bge-small-zh-v1.5   # text 塔默认用主 model
+  dtype: float32
+
+data:
+  data_files: ["data/mm_pairs.jsonl"]
+  format: mm_pair
+  max_length: 512
+
+embed_mm:
+  pair: image_text
+  model_image: google/vit-base-patch16-224
+  # model_audio: openai/whisper-small   # audio_text 时用
+  temperature: 0.05
+  # shared_dim: 512
+
+train:
+  lr: 1.0e-4
+  epochs: 2
+  batch_size: 32
+  grad_accum: 1
+  output_dir: outputs/embed_mm

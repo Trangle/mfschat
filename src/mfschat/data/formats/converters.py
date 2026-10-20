@@ -216,3 +216,43 @@ def embedding_triplet_to_samples(obj: Any, *, row_no: int | None = None) -> list
             meta={"format": "embedding_triplet", "negatives": negs},
         )
     ]
+
+
+# ------------------------------------------------------------- mm_pair
+@register_format("mm_pair")
+def mm_pair_to_samples(obj: Any, *, row_no: int | None = None) -> list[Sample]:
+    """多模态配对：{"image"|"audio"|"text": ...} 中任意两模态成对。
+
+    例：{"image": "a.jpg", "text": "一只猫"} / {"audio": "a.wav", "text": "..."}。
+    媒体引用进 images/audios，文本进 completion，配对信息进 meta["pair"]。
+    """
+    if not isinstance(obj, dict):
+        raise _err(row_no, "mm_pair needs a dict")
+    present = [m for m in ("image", "audio", "text") if obj.get(m)]
+    if len(present) != 2:
+        raise _err(row_no, f"mm_pair needs exactly two modalities, got {present}")
+    sample = Sample(meta={"format": "mm_pair", "pair": present})
+    if "image" in present:
+        sample.images = [obj["image"]]
+    if "audio" in present:
+        sample.audios = [obj["audio"]]
+    if "text" in present:
+        sample.completion = str(obj["text"])
+    sample.meta["refs"] = {m: obj[m] for m in present}
+    return [sample]
+
+
+# ------------------------------------------------------------- decision
+@register_format("decision")
+def decision_to_samples(obj: Any, *, row_no: int | None = None) -> list[Sample]:
+    """决策样本：{"state", "questions": [{name, type, options/scale, answer, rejected?}]}.
+
+    answer 为正确选项（choice=选项文本，noul=true/false，score=数值）；
+    rejected 可选，决策 DPO 用。state -> prompt，questions -> meta。
+    """
+    if not isinstance(obj, dict) or "state" not in obj or "questions" not in obj:
+        raise _err(row_no, "decision needs {'state', 'questions'}")
+    qs = obj["questions"]
+    if not isinstance(qs, list) or not qs:
+        raise _err(row_no, "decision questions must be a non-empty list")
+    return [Sample(prompt=str(obj["state"]), meta={"format": "decision", "questions": qs})]

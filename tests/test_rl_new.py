@@ -236,3 +236,28 @@ def test_eval_scoring(tmp_path):
     rp = run_eval(str(data), out, engine=FakeEngine())
     s = summarize_eval(rp)
     assert s["n"] == 1 and s["n_scored"] == 1 and s["accuracy"] == 1.0
+
+
+# ---------- model soup ----------
+
+
+def test_soup_avg():
+    import torch
+
+    from mfschat.export.soup import average_state_dicts
+
+    a = {"w": torch.ones(2, 2), "b": torch.tensor([1.0, 3.0])}
+    b = {"w": torch.full((2, 2), 3.0), "b": torch.tensor([3.0, 5.0])}
+    out = average_state_dicts([a, b])
+    assert torch.allclose(out["w"], torch.full((2, 2), 2.0))
+    assert torch.allclose(out["b"], torch.tensor([2.0, 4.0]))
+    # 加权
+    out2 = average_state_dicts([a, b], weights=[3.0, 1.0])
+    assert torch.allclose(out2["w"], torch.full((2, 2), 1.5))
+    # key 不一致报错
+    try:
+        average_state_dicts([a, {"x": torch.ones(1)}])
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("key 不一致应报错")

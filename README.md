@@ -32,11 +32,11 @@ mfschat data flywheel --eval outputs/eval.jsonl --output data/badcase.jsonl
 
 ## 能力
 
-- **训练**：PT / SFT / LoRA（+unsloth 加速）/ QLoRA / DPO（15 种 loss 组合）/ ORPO / SimPO /
+- **训练**：PT / SFT / LoRA·DoRA·PiSSA·IA3·Prompt/Prefix Tuning（+unsloth 加速）/ QLoRA / DPO（15 种 loss 组合）/ ORPO / SimPO /
   KTO / RM / GRPO（GSPO/DAPO/vLLM 采样）/ RLOO / OPD / MOPD（多老师蒸馏）/ Muon 优化器
 - **数据四层**：格式组织 → 多模态管道（text/vision/audio/video）→ 样本管理（含飞轮回流）→ reward 计算层
 - **并行**：DeepSpeed ZeRO-1/2/3（+offload/ZeRO++）、FSDP2、Ulysses 序列并行、Megatron 桥接（4D/5D）
-- **部署**：hf / vllm / sglang 引擎门面，OpenAI 兼容 API，GGUF / AWQ / GPTQ / bnb-4bit 导出
+- **部署**：hf / vllm / sglang 引擎门面，OpenAI 兼容 API，离线批量推理（`mfschat infer`），GGUF / AWQ / GPTQ / bnb-4bit 导出，model soup 合并
 - **评测**：本地问答集打分、lm-eval、LightEval；eval 结果进 Gradio
 - **页面**：Gradio 训练/评测/推理/导出四 tab
 - **容错**：`train.resume: auto` 断点续训

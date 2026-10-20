@@ -56,13 +56,15 @@ class DataArgs:
 class LoraArgs:
     """LoRA 系列微调参数。"""
 
-    finetuning_type: str = "lora"  # lora / qlora / dora / rslora / pissa / freeze / full
+    finetuning_type: str = "lora"  # lora/qlora/dora/rslora/pissa/ia3/prompt/prefix/freeze/full
     lora_rank: int = 8  # r
     lora_alpha: int = 16  # alpha，一般取 2*r
     lora_dropout: float = 0.05
     lora_target: str = "default"  # all=自动发现全部 nn.Linear；default=q/k/v/o；或逗号分隔名单
     exclude_lm_head: bool = True  # lora_target=all 时是否排除 lm_head
     modules_to_save: list[str] = field(default_factory=list)  # freeze/full 时额外训练的模块
+    num_virtual_tokens: int = 20  # prompt/prefix tuning 的虚拟 token 数
+    prompt_init_text: str = ""  # prompt tuning 用文本初始化（空=随机）
     use_unsloth: bool = (
         False  # 走 unsloth FastLanguageModel 加速（需 pip install 'mfschat[unsloth]'）
     )

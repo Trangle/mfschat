@@ -10,7 +10,18 @@ from typing import Any
 
 from .args import LoraArgs
 
-FINETUNE_TYPES = ("lora", "qlora", "dora", "rslora", "pissa", "freeze", "full")
+FINETUNE_TYPES = (
+    "lora",
+    "qlora",
+    "dora",
+    "rslora",
+    "pissa",
+    "ia3",
+    "prompt",
+    "prefix",
+    "freeze",
+    "full",
+)
 # lora_target="default" 时的 qkv(+o) 名单（Llama/Qwen 系命名）
 DEFAULT_TARGET_MODULES = ["q_proj", "k_proj", "v_proj", "o_proj"]
 
@@ -141,6 +152,44 @@ def init_adapter(model: Any, args: LoraArgs | dict):
             if any(k in name for k in args.modules_to_save):
                 p.requires_grad = True
         return model, None
+
+    if ftype in ("ia3", "prompt", "prefix"):
+        # 非 LoRA 系 PEFT：参数高效微调的另外三条路线
+        try:
+            from peft import get_peft_model
+        except ImportError as e:
+            raise ImportError(f"{ftype} 微调需要 peft：pip install 'mfschat[lora]'") from e
+        if ftype == "ia3":
+            from peft import IA3Config
+
+            # peft 要求 feedforward_modules ⊆ target_modules
+            targets = resolve_target_modules(model, args)
+            ff = ["down_proj"]
+            targets = sorted(set(targets) | set(ff))
+            peft_cfg = IA3Config(
+                target_modules=targets,
+                feedforward_modules=ff,
+                task_type="CAUSAL_LM",
+            )
+        elif ftype == "prompt":
+            from peft import PromptTuningConfig, PromptTuningInit
+
+            peft_cfg = PromptTuningConfig(
+                task_type="CAUSAL_LM",
+                num_virtual_tokens=args.num_virtual_tokens,
+                prompt_tuning_init=(
+                    PromptTuningInit.TEXT if args.prompt_init_text else PromptTuningInit.RANDOM
+                ),
+                prompt_tuning_init_text=args.prompt_init_text or None,
+            )
+        else:  # prefix
+            from peft import PrefixTuningConfig
+
+            peft_cfg = PrefixTuningConfig(
+                task_type="CAUSAL_LM",
+                num_virtual_tokens=args.num_virtual_tokens,
+            )
+        return get_peft_model(model, peft_cfg), peft_cfg
 
     target_modules = resolve_target_modules(model, args)
 

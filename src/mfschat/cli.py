@@ -67,8 +67,37 @@ def evaluate(
     """评测：mfschat evaluate -m <path> -d qa.jsonl"""
     from mfschat.eval.runner import run_eval
 
-    run_eval(model, dataset, output, backend=backend)
+    run_eval(dataset, output, model_path=model, backend=backend)
     console.print(f"[green]评测完成，结果写入 {output}[/green]")
+
+
+@app.command()
+def infer(
+    model: str = typer.Option(..., "--model", "-m", help="模型路径或 HF id"),
+    dataset: str = typer.Option(..., "--dataset", "-d", help="prompts jsonl"),
+    output: str = typer.Option("predictions.jsonl", "--output", "-o", help="输出 jsonl"),
+    backend: str = typer.Option("huggingface", help="huggingface | vllm | sglang"),
+    max_new_tokens: int = typer.Option(256, help="最大生成 token"),
+    temperature: float = typer.Option(0.0, help="采样温度"),
+    limit: int = typer.Option(None, help="只跑前 N 条"),
+):
+    """离线批量推理：mfschat infer -m <path> -d prompts.jsonl -o preds.jsonl
+
+    输出与 evaluate 同格式（prompt/prediction[/reference]），可直接接
+    evaluate 打分或 data flywheel 回流。
+    """
+    from mfschat.eval.runner import run_eval
+
+    run_eval(
+        dataset,
+        output,
+        model_path=model,
+        backend=backend,
+        max_new_tokens=max_new_tokens,
+        temperature=temperature,
+        limit=limit,
+    )
+    console.print(f"[green]推理完成，结果写入 {output}[/green]")
 
 
 data_app = typer.Typer(help="数据层工具", no_args_is_help=True)
@@ -170,3 +199,17 @@ def export_quant(
 
 if __name__ == "__main__":
     app()
+
+
+@export_app.command("soup")
+def export_soup(
+    models: list[str] = typer.Option(..., "--model", "-m", help="模型目录（重复传多个）"),
+    output: str = typer.Option(..., "--output", "-o", help="输出目录"),
+    weights: str = typer.Option(None, "--weights", help="逗号分隔权重，如 0.7,0.3"),
+):
+    """模型合并（model soup）：多个同架构模型权重平均"""
+    from mfschat.export.soup import soup_models
+
+    w = [float(x) for x in weights.split(",")] if weights else None
+    soup_models(models, output, weights=w)
+    console.print(f"[green]soup 已保存到 {output}[/green]")

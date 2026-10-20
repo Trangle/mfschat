@@ -151,3 +151,100 @@ parallel:
 
     run_train(cfg)
     assert os.path.isdir(out) and os.listdir(out)
+
+
+def test_embed_e2e(tiny_model, tmp_path):
+    """embed stage：tiny BERT 双塔训练 + 向量导出 + 检索指标。"""
+    d, _ = tiny_model
+    # tiny BERT（与 tiny_model 同词表）
+    import json as _json
+    import shutil
+
+    bert_dir = tmp_path / "bert"
+    bert_dir.mkdir()
+    src_tok = d / "model" / "tokenizer.json"
+    shutil.copy(src_tok, bert_dir / "tokenizer.json")
+    vocab = _json.loads(src_tok.read_text())["model"]["vocab"]
+    from transformers import BertConfig, BertModel, PreTrainedTokenizerFast
+
+    cfg = BertConfig(
+        vocab_size=len(vocab),
+        hidden_size=32,
+        num_hidden_layers=2,
+        num_attention_heads=2,
+        intermediate_size=64,
+        max_position_embeddings=128,
+    )
+    BertModel(cfg).save_pretrained(str(bert_dir))
+    PreTrainedTokenizerFast(
+        tokenizer_file=str(bert_dir / "tokenizer.json"),
+        bos_token="<s>",
+        eos_token="</s>",
+        pad_token="<pad>",
+        unk_token="<unk>",
+    ).save_pretrained(str(bert_dir))
+
+    data = tmp_path / "embed.jsonl"
+    rows = [
+        {"query": "hello world", "positive": "hello world answer", "negatives": ["dog runs"]},
+        {"query": "the cat", "positive": "the cat sat", "negatives": ["red sky"]},
+    ]
+    data.write_text("\n".join(_json.dumps(r) for r in rows), encoding="utf-8")
+    out = tmp_path / "out_embed"
+    cfg_path = _write_yaml(
+        tmp_path / "embed.yaml",
+        f"""
+stage: embed
+model:
+  model_name_or_path: {bert_dir}
+  dtype: float32
+data:
+  data_files: ["{data}"]
+  format: embedding_triplet
+  max_length: 32
+embed:
+  pooling: mean
+  temperature: 0.05
+  matryoshka_dims: [16, 32]
+train:
+  lr: 1.0e-3
+  epochs: 1
+  batch_size: 2
+  grad_accum: 1
+  output_dir: {out}
+parallel:
+  backend: none
+""",
+    )
+    from mfschat.train.runner import run_train
+
+    run_train(cfg_path)
+    assert (out / "model.safetensors").exists()
+
+    from mfschat.eval.retrieval import encode_texts, rank_metrics
+
+    vecs = encode_texts(str(out), ["hello world", "the cat"])
+    assert vecs.shape == (2, 32)
+    m = rank_metrics(vecs, vecs, [{0}, {1}], ks=(1,))
+    assert m["recall@1"] >= 0.0  # 随机初始化，只验链路
+
+
+def test_decide_e2e(tiny_model):
+    """decide：choice/noul/score 三原语结构与概率归一。"""
+    _, model_dir = tiny_model
+    from mfschat.serve.decide import Decider
+
+    dec = Decider(model_dir)
+    res = dec.decide(
+        "the",
+        [
+            {"name": "next", "type": "choice", "options": [" cat", " dog", " sky"]},
+            {"name": "is_cat", "type": "noul", "yes": " cat", "no": " dog"},
+            {"name": "sev", "type": "score", "scale": [1, 2, 3]},
+        ],
+    )
+    assert res["next"]["selected"] in (" cat", " dog", " sky")
+    assert abs(sum(res["next"]["probs"].values()) - 1.0) < 1e-6
+    assert 0.0 <= res["is_cat"]["p_yes"] <= 1.0
+    assert 1.0 <= res["sev"]["value"] <= 3.0
+    assert abs(sum(res["sev"]["distribution"].values()) - 1.0) < 1e-6

@@ -197,10 +197,6 @@ def export_quant(
     console.print(f"[green]量化模型已导出到 {output}[/green]")
 
 
-if __name__ == "__main__":
-    app()
-
-
 @export_app.command("soup")
 def export_soup(
     models: list[str] = typer.Option(..., "--model", "-m", help="模型目录（重复传多个）"),
@@ -213,3 +209,50 @@ def export_soup(
     w = [float(x) for x in weights.split(",")] if weights else None
     soup_models(models, output, weights=w)
     console.print(f"[green]soup 已保存到 {output}[/green]")
+
+
+@app.command()
+def embed(
+    model: str = typer.Option(..., "--model", "-m", help="向量模型路径（embed stage 产物）"),
+    dataset: str = typer.Option(..., "--dataset", "-d", help="jsonl，每行含 text 字段"),
+    output: str = typer.Option("vectors.jsonl", "--output", "-o", help="输出 jsonl（含 vector）"),
+    pooling: str = typer.Option("mean", help="mean | cls | last_token"),
+):
+    """向量导出：mfschat embed -m <path> -d texts.jsonl -o vectors.jsonl"""
+    import json as _json
+
+    from mfschat.eval.retrieval import encode_texts
+
+    rows = []
+    with open(dataset, encoding="utf-8") as f:
+        for line in f:
+            line = line.strip()
+            if line:
+                rows.append(_json.loads(line))
+    texts = [r.get("text") or r.get("query") or r.get("prompt") or "" for r in rows]
+    vecs = encode_texts(model, texts, pooling=pooling)
+    with open(output, "w", encoding="utf-8") as f:
+        for r, v in zip(rows, vecs, strict=True):
+            f.write(_json.dumps({**r, "vector": v.tolist()}, ensure_ascii=False) + "\n")
+    console.print(f"[green]已导出 {len(rows)} 条向量（{vecs.shape[1]} 维）到 {output}[/green]")
+
+
+@app.command()
+def decide(
+    model: str = typer.Option(..., "--model", "-m", help="因果 LM 路径"),
+    state: str = typer.Option(..., "--state", help="上下文文本"),
+    question: list[str] = typer.Option(..., "--question", "-q", help="问题 JSON，可重复"),
+):
+    """零 token 决策：mfschat decide -m <path> --state "..." -q '<问题 JSON>'"""
+    import json as _json
+
+    from mfschat.serve.decide import Decider
+
+    questions = [_json.loads(q) for q in question]
+    decider = Decider(model)
+    result = decider.decide(state, questions)
+    console.print(_json.dumps(result, ensure_ascii=False, indent=2))
+
+
+if __name__ == "__main__":
+    app()

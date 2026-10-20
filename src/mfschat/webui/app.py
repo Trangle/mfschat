@@ -255,7 +255,21 @@ def launch_ui(
 
         with gr.Tab("train 训练"):
             stage = gr.Dropdown(
-                ["sft", "lora", "dpo", "grpo", "rloo", "kto", "opd", "mopd", "rm", "pt"],
+                [
+                    "sft",
+                    "lora",
+                    "dpo",
+                    "grpo",
+                    "rloo",
+                    "kto",
+                    "opd",
+                    "mopd",
+                    "orpo",
+                    "simpo",
+                    "embed",
+                    "rm",
+                    "pt",
+                ],
                 value="lora",
                 label="stage",
             )

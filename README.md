@@ -36,8 +36,9 @@ mfschat data flywheel --eval outputs/eval.jsonl --output data/badcase.jsonl
   KTO / RM / GRPO（GSPO/DAPO/vLLM 采样）/ RLOO / OPD / MOPD（多老师蒸馏）/ Muon 优化器
 - **数据四层**：格式组织 → 多模态管道（text/vision/audio/video）→ 样本管理（含飞轮回流）→ reward 计算层
 - **并行**：DeepSpeed ZeRO-1/2/3（+offload/ZeRO++）、FSDP2、Ulysses 序列并行、Megatron 桥接（4D/5D）
-- **部署**：hf / vllm / sglang 引擎门面，OpenAI 兼容 API，离线批量推理（`mfschat infer`），GGUF / AWQ / GPTQ / bnb-4bit 导出，model soup 合并
-- **评测**：本地问答集打分、lm-eval、LightEval；eval 结果进 Gradio
+- **部署**：hf / vllm / sglang 引擎门面，OpenAI 兼容 API，离线批量推理（`mfschat infer`），零 token 决策（`mfschat decide`，choice/noul/score），GGUF / AWQ / GPTQ / bnb-4bit 导出，model soup 合并
+- **评测**：本地问答集打分、检索评估（Recall@K/NDCG/MRR）、lm-eval、LightEval；eval 结果进 Gradio
+- **向量**：embed stage 双塔对比训练（InfoNCE + Matryoshka + 难负例），`mfschat embed` 向量导出
 - **页面**：Gradio 训练/评测/推理/导出四 tab
 - **容错**：`train.resume: auto` 断点续训
 

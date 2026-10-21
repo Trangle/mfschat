@@ -96,12 +96,14 @@ def run(cfg: StageConfig) -> None:
     train_cfg = section(cfg, "train")
     dec_cfg = section(cfg, "decision")
     beta = float(dec_cfg.get("beta", 0.1))
+    # RLCD2：严格真值评分规则（单规则名或 {规则: 权重} 复合）；默认 log（=CE）
+    rule_spec = dec_cfg.get("rules") or dec_cfg.get("rule", "log")
 
     samples = load_samples(cfg)
     items = decision_items(samples)
     if not items:
         raise ValueError("无有效决策样本（questions 需带 answer）")
-    print(f"[mfschat][decision] 决策题数: {len(items)}，beta={beta}")
+    print(f"[mfschat][decision] 决策题数: {len(items)}，beta={beta}，rule={rule_spec}")
 
     tokenizer = load_tokenizer(cfg.model_name_or_path, section(cfg, "model"))
     if tokenizer.pad_token is None:
@@ -175,9 +177,9 @@ def run(cfg: StageConfig) -> None:
                 if rejected is not None:
                     losses.append(-F.logsigmoid(beta * (lp[target] - lp[rejected])))
                 else:
-                    losses.append(
-                        F.cross_entropy(lp.unsqueeze(0), torch.tensor([target], device=lp.device))
-                    )
+                    from mfschat.train.scoring_rules import scoring_rule_loss
+
+                    losses.append(scoring_rule_loss(lp, target, rule_spec))
             loss = torch.stack(losses).mean()
             return (loss, None) if return_outputs else loss
 
@@ -191,6 +193,23 @@ def run(cfg: StageConfig) -> None:
     train_with_resume(trainer, cfg, train_cfg)
     trainer.save_model(cfg.output_dir)
     tokenizer.save_pretrained(cfg.output_dir)
+    if dec_cfg.get("calibrate"):
+        # RLCD2 校准闭环：训练后在训练题上拟合温度，存 calibration.json
+        # （serve 侧 Decider 会自动加载，decide 输出的概率即校准后概率）
+        import json as _json
+        import os as _os
+
+        from mfschat.serve.decide import Decider
+        from mfschat.train.scoring_rules import fit_temperature
+
+        decider = Decider.from_model_tokenizer(model, tokenizer)
+        lp_list = [decider.option_logprobs(it["context"], it["options"]) for it in items]
+        tgt_list = [it["target"] for it in items]
+        temp, ece0, ece1 = fit_temperature(lp_list, tgt_list)
+        cal = {"temperature": temp, "ece_before": ece0, "ece_after": ece1}
+        with open(_os.path.join(cfg.output_dir, "calibration.json"), "w", encoding="utf-8") as f:
+            _json.dump(cal, f, ensure_ascii=False, indent=2)
+        print(f"[mfschat][decision] 温度校准: T={temp:.3f}，ECE {ece0:.4f} -> {ece1:.4f}")
     print(f"[mfschat][decision] 完成，模型已保存到 {cfg.output_dir}")
 
 

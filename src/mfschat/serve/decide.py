@@ -49,6 +49,7 @@ class Decider:
         model_path: str,
         trust_remote_code: bool = True,
         dtype: Any = None,
+        temperature: float | None = None,
     ):
         import torch
         from transformers import AutoModelForCausalLM, AutoTokenizer
@@ -63,9 +64,25 @@ class Decider:
             model_path, trust_remote_code=trust_remote_code, dtype=dtype
         )
         self.model.eval()
+        # RLCD2 校准：显式 temperature 优先；否则自动加载模型目录的 calibration.json
+        self.temperature = 1.0
+        if temperature is not None:
+            self.temperature = float(temperature)
+        else:
+            import json
+            import os
+
+            cal_path = os.path.join(model_path, "calibration.json")
+            if os.path.isfile(cal_path):
+                try:
+                    self.temperature = float(
+                        json.load(open(cal_path, encoding="utf-8")).get("temperature", 1.0)
+                    )
+                except Exception:
+                    self.temperature = 1.0
 
     @classmethod
-    def from_model_tokenizer(cls, model, tokenizer) -> Decider:
+    def from_model_tokenizer(cls, model, tokenizer, temperature: float = 1.0) -> Decider:
         """用已加载的 model/tokenizer 构造（serve API 复用引擎权重，避免重载）。"""
         import torch
 
@@ -73,6 +90,7 @@ class Decider:
         obj._torch = torch
         obj.model = model
         obj.tokenizer = tokenizer
+        obj.temperature = float(temperature)
         if obj.tokenizer.pad_token is None:
             obj.tokenizer.pad_token = obj.tokenizer.eos_token
         return obj
@@ -102,6 +120,9 @@ class Decider:
                 pos = start + j - 1
                 total += float(logp[i, pos, s[j]])
             out.append(total)
+        # 温度缩放（RLCD2 校准）：T=1 时无操作；概率在 decide() 里由这组值算出
+        if self.temperature != 1.0:
+            out = [v / self.temperature for v in out]
         return out
 
     def decide(self, state: str, questions: list[dict]) -> dict[str, Any]:

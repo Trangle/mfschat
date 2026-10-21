@@ -208,7 +208,21 @@ def create_app(engine: BaseEngine):
             )
         from .decide import Decider
 
-        decider = Decider.from_model_tokenizer(model, tok)
+        temperature = 1.0
+        model_path = getattr(engine, "model_path", "")
+        if model_path:
+            import json
+            import os
+
+            cal_path = os.path.join(model_path, "calibration.json")
+            if os.path.isfile(cal_path):
+                try:
+                    temperature = float(
+                        json.load(open(cal_path, encoding="utf-8")).get("temperature", 1.0)
+                    )
+                except Exception:
+                    temperature = 1.0
+        decider = Decider.from_model_tokenizer(model, tok, temperature=temperature)
         return decider.decide(req.state, req.questions)
 
     return app

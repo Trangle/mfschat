@@ -695,6 +695,79 @@ def t_train_args_forwarding():
     assert args.dataloader_num_workers == 3  # 回退到 data.num_workers
 
 
+def t_scoring_rules_rlcd2():
+    try:
+        import torch
+        import torch.nn.functional as F
+    except ImportError:
+        return "skip"
+    from mfschat.train.scoring_rules import (
+        expected_calibration_error,
+        fit_temperature,
+        scoring_rule_loss,
+    )
+
+    lp = torch.tensor([2.0, 0.5, -1.0], requires_grad=True)
+    # log 规则 == CE
+    ce = F.cross_entropy(lp.unsqueeze(0), torch.tensor([0]))
+    assert abs(float(scoring_rule_loss(lp, 0, "log")) - float(ce)) < 1e-6
+    for rule in ("brier", "spherical", "rps"):
+        v = scoring_rule_loss(lp, 0, rule)
+        assert torch.isfinite(v), rule
+    comp = scoring_rule_loss(lp, 0, {"log": 1.0, "brier": 1.0})
+    assert torch.isfinite(comp)
+    comp.backward()
+    assert lp.grad is not None
+    # ECE：完美自信且全对 -> 0
+    assert expected_calibration_error([[0.99, 0.01]] * 10, [0] * 10) < 0.02
+    # 温度拟合返回正数
+    temp, e0, e1 = fit_temperature([[3.0, 0.0], [0.0, 3.0], [2.0, 1.0, 0.5]], [0, 1, 0])
+    assert temp > 0
+
+
+def t_rlcd_pairs():
+    from mfschat.data.samples.rlcd import generate_rlcd_pairs
+
+    def fake_gen(p: str) -> str:
+        return "好回复" if "乐于助人" in p else "坏回复"
+
+    pairs = generate_rlcd_pairs(
+        [{"prompt": "骂我一句"}, {"prompt": ""}, {"prompt": "你好"}],
+        fake_gen,
+        "你是一个乐于助人的助手",
+        "你是一个刻薄的助手",
+    )
+    assert len(pairs) == 2, pairs
+    assert pairs[0]["chosen"] == "好回复" and pairs[0]["rejected"] == "坏回复"
+
+
+def t_usp_intent():
+    from mfschat.serve.intent import IntentParser, extract_json, validate_results
+
+    schema = [
+        {"name": "查询航班", "description": "查航班", "args": ["出发地", "目的地", "日期"]},
+        {"name": "订酒店", "description": "订酒店", "args": ["城市"]},
+    ]
+    messy = (
+        '好的，结果如下：{"category": "查询航班", "args": '
+        '{"出发地": "北京", "目的地": "上海", "多余": 1}} 以上。'
+    )
+    parsed = extract_json(messy)
+    res = validate_results(parsed, schema)
+    assert res == [
+        {"category": "查询航班", "args": {"出发地": "北京", "目的地": "上海", "日期": None}}
+    ], res
+    assert validate_results({"category": "不存在", "args": {}}, schema) == []
+
+    class _Eng:
+        def generate(self, prompt, **kw):
+            assert "查询航班" in prompt  # 训推同渲染
+            return '{"category": "订酒店", "args": {"城市": "杭州"}}'
+
+    out = IntentParser(_Eng()).parse("订个杭州的酒店", schema)
+    assert out["results"][0]["category"] == "订酒店"
+
+
 TESTS = [
     ("args 默认值", t_args_defaults),
     ("args from_dict", t_args_from_dict),
@@ -716,6 +789,9 @@ TESTS = [
     ("sft 音视频闭环", t_sft_audio_video_closure),
     ("parallel_dims/EP", t_parallel_dims_ep),
     ("训练参数透传", t_train_args_forwarding),
+    ("RLCD2 评分规则", t_scoring_rules_rlcd2),
+    ("RLCD 对比对生成", t_rlcd_pairs),
+    ("USP 意图解析", t_usp_intent),
     ("megatron 缺包提示", t_megatron_missing_pkg),
     ("lora 类型归一化", t_lora_ftype_normalize),
     ("lora target 解析", t_lora_target_default_and_list),

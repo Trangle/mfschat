@@ -43,19 +43,26 @@ def _build_train_config(
     output_dir: str,
 ) -> dict[str, Any]:
     files = [p.strip() for p in (data_files or "").replace("\n", ",").split(",") if p.strip()]
+    # runner 期望嵌套段（model/data/lora/train）；"lora" 是 sft 的 UI 别名
+    real_stage = "sft" if stage == "lora" else stage
     cfg: dict[str, Any] = {
-        "stage": stage,
-        "model_name_or_path": model_name_or_path.strip(),
-        "data_files": files,
-        "lora_rank": int(lora_rank),
-        "lora_alpha": int(lora_alpha),
-        "learning_rate": float(learning_rate),
-        "num_train_epochs": float(num_train_epochs),
-        "per_device_train_batch_size": int(per_device_train_batch_size),
-        "output_dir": output_dir.strip() or "outputs",
+        "stage": real_stage,
+        "model": {"model_name_or_path": model_name_or_path.strip()},
+        "data": {"data_files": files},
+        "lora": {
+            "finetuning_type": "lora" if stage == "lora" else "full",
+            "lora_rank": int(lora_rank),
+            "lora_alpha": int(lora_alpha),
+        },
+        "train": {
+            "lr": float(learning_rate),
+            "epochs": float(num_train_epochs),
+            "batch_size": int(per_device_train_batch_size),
+            "output_dir": output_dir.strip() or "outputs",
+        },
     }
     if deepspeed and deepspeed.strip():
-        cfg["deepspeed"] = deepspeed.strip()
+        cfg["train"]["deepspeed_config"] = deepspeed.strip()
     return cfg
 
 
@@ -250,7 +257,7 @@ def launch_ui(
 
     with gr.Blocks(title="mfschat 训练平台") as demo:
         gr.Markdown(
-            "# mfschat 训练平台\nSFT / DPO / GRPO / RLOO / OPD / MOPD 训练 · 推理 · 导出 · 评测"
+            "# mfschat 训练平台\nSFT / DPO / GRPO / 蒸馏 / 向量 / 决策 训练 · 推理 · 导出 · 评测"
         )
 
         with gr.Tab("train 训练"):
@@ -267,6 +274,8 @@ def launch_ui(
                     "orpo",
                     "simpo",
                     "embed",
+                    "embed_mm",
+                    "decision",
                     "rm",
                     "pt",
                 ],

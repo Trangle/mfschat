@@ -1,0 +1,27 @@
+# USP 意图理解 SFT（Xing4.0-29B-Intent 式：category + args 统一语义解析）
+# 数据格式 usp_intent：{"text", "schema": [{name, description, args}],
+#   "category", "args"} 或多意图 {"results": [...]}
+# 训完用 mfschat intent -m <out> --schema s.json --text "..." 解析。
+# 用法：mfschat train --config examples/usp_intent_sft.yaml
+stage: sft
+
+model:
+  model_name_or_path: Qwen/Qwen2.5-7B-Instruct
+  dtype: bfloat16
+
+data:
+  data_files: ["data/usp_intent.jsonl"]
+  format: usp_intent
+  max_length: 2048
+
+lora:
+  finetuning_type: lora
+  lora_rank: 16
+  lora_alpha: 32
+
+train:
+  lr: 2.0e-4
+  epochs: 3
+  batch_size: 4
+  grad_accum: 4
+  output_dir: outputs/usp-intent

@@ -146,6 +146,44 @@ def data_flywheel(
     console.print(f"[green]飞轮回流完成：{info}[/green]")
 
 
+@data_app.command("rlcd")
+def data_rlcd(
+    model: str = typer.Option(..., "--model", "-m", help="生成用模型（基座/待对齐模型）"),
+    input: str = typer.Option(..., "--input", "-i", help="prompts jsonl（{prompt}）"),
+    output: str = typer.Option(..., "--output", "-o", help="偏好对输出 jsonl"),
+    positive: str = typer.Option(
+        "你是一个乐于助人、无害且诚实的助手。",
+        "--positive",
+        help="正向方向指令（鼓励目标属性）",
+    ),
+    negative: str = typer.Option(
+        "你是一个冷漠、刻薄且不负责任的助手。",
+        "--negative",
+        help="负向方向指令（鼓励相反属性）",
+    ),
+    max_new_tokens: int = typer.Option(256, help="每条生成上限"),
+):
+    """RLCD 对比蒸馏：正负方向提示各生成一条，自动构造 DPO 偏好对"""
+    import json
+
+    from mfschat.data.samples.rlcd import generate_rlcd_pairs
+    from mfschat.serve.engines import HFEngine
+
+    records = [json.loads(line) for line in open(input, encoding="utf-8") if line.strip()]
+    engine = HFEngine(model)
+    pairs = generate_rlcd_pairs(
+        records,
+        lambda p: engine.generate(p, max_new_tokens=max_new_tokens, temperature=0.7),
+        positive,
+        negative,
+    )
+    with open(output, "w", encoding="utf-8") as f:
+        for r in pairs:
+            f.write(json.dumps(r, ensure_ascii=False) + "\n")
+    n = len(pairs)
+    console.print(f"[green]RLCD 偏好对生成完成：{len(records)} prompts -> {n} pairs[/green]")
+
+
 export_app = typer.Typer(help="模型导出工具", no_args_is_help=True)
 app.add_typer(export_app, name="export")
 
@@ -251,6 +289,24 @@ def decide(
     questions = [_json.loads(q) for q in question]
     decider = Decider(model)
     result = decider.decide(state, questions)
+    console.print(_json.dumps(result, ensure_ascii=False, indent=2))
+
+
+@app.command()
+def intent(
+    model: str = typer.Option(..., "--model", "-m", help="生成模型路径"),
+    schema: str = typer.Option(..., "--schema", help="Schema JSON 文件（类别数组）"),
+    text: str = typer.Option(..., "--text", help="待解析的用户输入"),
+):
+    """USP 意图解析（Xing 式）：mfschat intent -m <path> --schema s.json --text "..." """
+    import json as _json
+
+    from mfschat.serve.engines import HFEngine
+    from mfschat.serve.intent import IntentParser
+
+    cats = _json.load(open(schema, encoding="utf-8"))
+    parser = IntentParser(HFEngine(model))
+    result = parser.parse(text, cats)
     console.print(_json.dumps(result, ensure_ascii=False, indent=2))
 
 

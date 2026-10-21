@@ -151,6 +151,8 @@ def samples_from_records(records: list[dict], format_hint: str = "auto") -> list
             format_hint = "mm_pair"
         elif {"state", "questions"} <= keys:
             format_hint = "decision"
+        elif "schema" in keys and ("category" in keys or "results" in keys):
+            format_hint = "usp_intent"
         elif "text" in keys:
             format_hint = "pretrain_text"
         elif "messages" in keys:

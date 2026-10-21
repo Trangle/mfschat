@@ -294,3 +294,57 @@ def grpo_prompts_to_samples(obj: Any, *, row_no: int | None = None) -> list[Samp
     if isinstance(obj.get("messages"), list):
         messages = [_message_from_dict(m, row_no) for m in obj["messages"]]
     return [Sample(messages=messages, prompt=obj.get("prompt"), meta={"format": "grpo_prompts"})]
+
+
+# ------------------------------------------------------------- USP 意图解析（Xing 式）
+def render_usp_prompt(text: str, schema: list[dict]) -> str:
+    """USP（Unified Schema-driven Semantic Parsing）提示渲染。
+
+    Xing4.0-29B-Intent 式统一语义解析：开发者给 Schema（候选类别 +
+    类别说明 + 可抽取字段），模型输出 category + args 的 JSON；
+    意图识别/槽位填充/NER/关系/事件抽取共用同一套格式。
+    训练（usp_intent 格式）与服务（serve.intent.IntentParser）共用本渲染，
+    保证训推提示完全一致。
+    """
+    lines = [
+        "你是意图理解模型。根据给定的模式（Schema）解析用户输入，输出 JSON。",
+        "模式（类别: 说明（参数: 字段列表））:",
+    ]
+    for cat in schema:
+        desc = cat.get("description", "")
+        fields = "、".join(cat.get("args", []))
+        lines.append(f"- {cat['name']}: {desc}（参数: {fields}）")
+    lines.append(f"输入: {text}")
+    lines.append("输出（只输出 JSON；单意图为对象，多意图为数组）:")
+    return "\n".join(lines)
+
+
+def usp_target_json(obj: dict) -> str:
+    """训练目标 JSON：{category, args} 或多意图数组。"""
+    import json as _json
+
+    if isinstance(obj.get("results"), list):
+        return _json.dumps(obj["results"], ensure_ascii=False)
+    return _json.dumps(
+        {"category": obj.get("category"), "args": obj.get("args", {})},
+        ensure_ascii=False,
+    )
+
+
+@register_format("usp_intent")
+def usp_intent_to_samples(obj: Any, *, row_no: int | None = None) -> list[Sample]:
+    """USP 意图样本：{"text", "schema", "category", "args"} 或 {"results": [...]}。"""
+    if not isinstance(obj, dict) or "text" not in obj or "schema" not in obj:
+        raise _err(row_no, "usp_intent needs {'text', 'schema', 'category'/'results'}")
+    if "category" not in obj and "results" not in obj:
+        raise _err(row_no, "usp_intent needs 'category' or 'results'")
+    prompt = render_usp_prompt(str(obj["text"]), obj["schema"])
+    return [
+        Sample(
+            messages=[
+                Message.text(Role.USER, prompt),
+                Message.text(Role.ASSISTANT, usp_target_json(obj)),
+            ],
+            meta={"format": "usp_intent"},
+        )
+    ]

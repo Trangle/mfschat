@@ -80,6 +80,8 @@ def detect_format(obj: Any) -> str:
         return "embedding_triplet"
     if ("image" in keys or "audio" in keys) and "text" in keys:
         return "mm_pair"
+    if "schema" in keys and ("category" in keys or "results" in keys):
+        return "usp_intent"
     if "messages" in keys:
         return "openai_messages"
     if "instruction" in keys:

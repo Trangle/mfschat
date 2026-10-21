@@ -31,6 +31,8 @@ cfg.extra 参数（-> 默认值）：
 
 from __future__ import annotations
 
+from typing import Any
+
 from ._common import (
     build_training_args,
     load_causal_lm,
@@ -42,7 +44,6 @@ from ._common import (
     maybe_muon_optimizers,
     msgs_to_dicts,
     pack_tokenized,
-    sample_has_images,
     section,
     tokenize_sft_example,
     train_with_resume,
@@ -70,15 +71,61 @@ def _tokenize_samples(samples, tokenizer, max_length: int) -> list[dict]:
     return out
 
 
+def _sample_media_kind(s) -> str | None:
+    """样本的媒体类型：audio > video > image（按样本字段与 content block 判断）。"""
+    from mfschat.data.schema import Modality
+
+    kinds = set()
+    if getattr(s, "audios", None):
+        kinds.add("audio")
+    if getattr(s, "videos", None):
+        kinds.add("video")
+    if getattr(s, "images", None):
+        kinds.add("image")
+    for m in getattr(s, "messages", []) or []:
+        for b in getattr(m, "content", []) or []:
+            mod = getattr(b, "modality", None)
+            if mod == Modality.AUDIO:
+                kinds.add("audio")
+            elif mod == Modality.VIDEO:
+                kinds.add("video")
+            elif mod == Modality.IMAGE:
+                kinds.add("image")
+    for kind in ("audio", "video", "image"):
+        if kind in kinds:
+            return kind
+    return None
+
+
 def _tokenize_mm_samples(samples, tokenizer, processor, max_length: int) -> list[dict]:
-    """多模态 SFT 编码：VisionPipeline（image 占位 + labels mask + 视觉特征）."""
+    """多模态 SFT 编码：按样本媒体类型分派 Vision/Audio/VideoPipeline。
+
+    音频/视频 pipeline 产出原始 payload（audios/videos），由 collator 在
+    batch 级用 processor 转换（feature_extractor / video 处理）。
+    """
+    from mfschat.data.pipelines.audio import AudioPipeline
+    from mfschat.data.pipelines.video import VideoPipeline
     from mfschat.data.pipelines.vision import VisionPipeline
 
-    pipe = VisionPipeline(tokenizer)
+    pipes: dict[str, Any] = {}
+
+    def pipe_for(kind: str):
+        if kind not in pipes:
+            if kind == "audio":
+                pipes[kind] = AudioPipeline()
+            elif kind == "video":
+                pipes[kind] = VideoPipeline()
+            else:
+                pipes[kind] = VisionPipeline(tokenizer)
+        return pipes[kind]
+
     out = []
     for s in samples:
+        kind = _sample_media_kind(s) or "image"
         try:
-            ex = pipe.process(s, tokenizer=tokenizer, processor=processor, max_length=max_length)
+            ex = pipe_for(kind).process(
+                s, tokenizer=tokenizer, processor=processor, max_length=max_length
+            )
         except Exception as e:  # noqa: BLE001 - 单样本失败跳过，不中断整批
             print(f"[mfschat][sft] 多模态样本编码失败已跳过: {str(e)[:120]}")
             continue
@@ -87,8 +134,14 @@ def _tokenize_mm_samples(samples, tokenizer, processor, max_length: int) -> list
     return out
 
 
-def _mm_collator(tokenizer):
-    """多模态 collator：pad 文本三件套 + 堆叠视觉特征."""
+def _mm_collator(tokenizer, processor=None):
+    """多模态 collator：pad 文本三件套 + 媒体特征。
+
+    - processor 已编码的张量键（pixel_values 等）：逐样本堆叠；
+    - audios 原始 payload：batch 级过 feature_extractor -> input_features；
+    - videos 原始 payload：batch 级过 processor(videos=...) ->
+      pixel_values_videos / video_grid_thw（不支持时退化为帧图 pixel_values）。
+    """
     import torch
 
     pad_id = tokenizer.pad_token_id if tokenizer.pad_token_id is not None else 0
@@ -111,7 +164,9 @@ def _mm_collator(tokenizer):
         vis_keys = set()
         for f in features:
             vis_keys.update(
-                k for k in f if k not in ("input_ids", "labels", "attention_mask", "images")
+                k
+                for k in f
+                if k not in ("input_ids", "labels", "attention_mask", "images", "audios", "videos")
             )
         for key in sorted(vis_keys):
             vals = [f[key] for f in features if key in f]
@@ -123,9 +178,69 @@ def _mm_collator(tokenizer):
                     f"（{[getattr(v, 'shape', None) for v in vals]}），"
                     f"请统一图片分辨率/数量。原始错误：{e}"
                 ) from e
+        _add_audio_features(batch, features, processor)
+        _add_video_features(batch, features, processor)
         return batch
 
     return collate
+
+
+def _add_audio_features(batch: dict, features: list[dict], processor) -> None:
+    """audios payload -> input_features（batch 级 feature_extractor）。"""
+    import torch
+
+    arrays: list = []
+    srs: set[int] = set()
+    for f in features:
+        for a in f.get("audios") or []:
+            arrays.append(a["array"])
+            srs.add(int(a.get("sampling_rate", 16000)))
+    if not arrays:
+        return
+    if processor is None:
+        raise ValueError("音频样本需要 processor（含 feature_extractor），但未提供")
+    fe = getattr(processor, "feature_extractor", processor)
+    enc = fe(
+        arrays,
+        sampling_rate=(next(iter(srs)) if len(srs) == 1 else 16000),
+        return_tensors="pt",
+    )
+    if "input_features" in enc:
+        batch["input_features"] = torch.as_tensor(enc["input_features"])
+    if "attention_mask" in enc:
+        batch["feature_attention_mask"] = torch.as_tensor(enc["attention_mask"])
+
+
+def _add_video_features(batch: dict, features: list[dict], processor) -> None:
+    """videos payload -> pixel_values_videos/video_grid_thw（或退化帧图）。"""
+    import torch
+
+    videos: list = []
+    for f in features:
+        for v in f.get("videos") or []:
+            videos.append(v["frames"])
+    if not videos:
+        return
+    if processor is None:
+        raise ValueError("视频样本需要 processor，但未提供")
+    try:
+        enc = processor(videos=videos, return_tensors="pt")
+        merged = {k: v for k, v in enc.items() if hasattr(v, "shape")}
+        if not merged:
+            raise ValueError("processor(videos=...) 未返回张量")
+        for k, v in merged.items():
+            batch[k] = torch.as_tensor(v)
+        return
+    except Exception:
+        pass  # 退化：帧当图片走 image_processor
+    frames = [fr for vid in videos for fr in vid]
+    ip = getattr(processor, "image_processor", processor)
+    enc = ip(images=frames, return_tensors="pt")
+    if "pixel_values" in enc:
+        pv = torch.as_tensor(enc["pixel_values"])
+        batch["pixel_values"] = (
+            torch.cat([batch["pixel_values"], pv], dim=0) if "pixel_values" in batch else pv
+        )
 
 
 @register_stage("sft")
@@ -143,7 +258,7 @@ def run(cfg: StageConfig) -> None:
 
     tokenizer = load_tokenizer(cfg.model_name_or_path, model_cfg)
     max_length = data_cfg.get("max_length", 4096)
-    is_mm = any(sample_has_images(s) for s in samples)
+    is_mm = any(_sample_media_kind(s) for s in samples)
     processor = None
     if is_mm:
         processor = load_processor(cfg.model_name_or_path, model_cfg)
@@ -165,7 +280,7 @@ def run(cfg: StageConfig) -> None:
 
     args = build_training_args(cfg, train_cfg)
     if is_mm:
-        collator = _mm_collator(tokenizer)
+        collator = _mm_collator(tokenizer, processor)
     else:
         collator = DataCollatorForLanguageModeling(tokenizer, mlm=False)
     trainer = Trainer(

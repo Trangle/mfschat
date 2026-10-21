@@ -128,9 +128,10 @@ def _shard(tensor, dim: int, tp_size: int, rank: int):
 def convert_hf_to_megatron_ranks(hf_state: dict, tp_size: int, family: str = "llama") -> list[dict]:
     """HF state_dict -> 按 TP rank 切分的 Megatron state_dict 列表（纯 torch）.
 
-    融合规则（Megatron GPT 惯例）：
-    - q/k/v 按 dim0 concat 为 attention.query_key_value，再按 dim0 切 TP 份；
-    - gate/up 按 dim0 concat 为 mlp.dense_h_to_4h，再按 dim0 切 TP 份。
+    融合规则（Megatron-LM 真实布局）：
+    - query_key_value：每个 rank 持有 [q_r; k_r; v_r]——q/k/v 各自按行（头）
+      切分后拼接。GQA 下 k/v 行数少于 q，同样成立；
+    - dense_h_to_4h：每个 rank 持有 [gate_r; up_r]。
     """
     import torch
 
@@ -165,29 +166,47 @@ def convert_hf_to_megatron_ranks(hf_state: dict, tp_size: int, family: str = "ll
                 v = parts.get(f"model.layers.{layer}.self_attn.v_proj.weight")
                 if q is None or k is None or v is None:
                     raise KeyError(f"layer {layer} 的 q/k/v 不全，无法 fuse")
-                fused_t = torch.cat([q, k, v], dim=0)
-                mg_key = f"{m}.attention.query_key_value.weight"
+                # 每 rank: [q_r; k_r; v_r]（各自切分后拼接，GQA 兼容）
+                for r in range(tp_size):
+                    ranks[r][f"{m}.attention.query_key_value.weight"] = torch.cat(
+                        [
+                            _shard(q, 0, tp_size, r),
+                            _shard(k, 0, tp_size, r),
+                            _shard(v, 0, tp_size, r),
+                        ],
+                        dim=0,
+                    )
             else:
                 gate = parts.get(f"model.layers.{layer}.mlp.gate_proj.weight")
                 up = parts.get(f"model.layers.{layer}.mlp.up_proj.weight")
                 if gate is None or up is None:
                     raise KeyError(f"layer {layer} 的 gate/up 不全，无法 fuse")
-                fused_t = torch.cat([gate, up], dim=0)
-                mg_key = f"{m}.mlp.dense_h_to_4h.weight"
-            for r in range(tp_size):
-                ranks[r][mg_key] = _shard(fused_t, 0, tp_size, r)
+                for r in range(tp_size):
+                    ranks[r][f"{m}.mlp.dense_h_to_4h.weight"] = torch.cat(
+                        [_shard(gate, 0, tp_size, r), _shard(up, 0, tp_size, r)],
+                        dim=0,
+                    )
     return ranks
 
 
 def merge_megatron_ranks(rank_states: list[dict], family: str = "llama") -> dict:
     """多 rank Megatron state_dict -> 完整 HF state_dict（逆操作，可 roundtrip）.
 
-    注意：query_key_value 按三等分拆回 q/k/v，仅支持 MHA（q/k/v 同头数）；
-    GQA 模型的逆向需要头数信息，待补。
+    query_key_value 布局为每 rank [q_r; k_r; v_r]：q 总行数由同层
+    attention.dense（o_proj，行并行）的 dim1 总长反推，k/v 总行数 =
+    (融合总行数 - q 总行数) / 2，因此 GQA（kv 头少于 q 头）同样可逆。
+    dense_h_to_4h 每 rank 为 [gate_r; up_r] 对半拆回。
     """
     import torch
 
     _check_family(family)
+    tp = len(rank_states)
+    # 预扫：每层 q 总行数（o_proj dim1 = q 头数 × head_dim）
+    q_rows: dict[str, int] = {}
+    for mg_key in rank_states[0]:
+        if ".attention.dense.weight" in mg_key:
+            layer = mg_key.split(".")[2]
+            q_rows[layer] = sum(rs[mg_key].shape[1] for rs in rank_states)
     hf_state: dict[str, object] = {}
     for mg_key in rank_states[0]:
         if mg_key == "transformer.embedding.word_embeddings.weight":
@@ -198,24 +217,45 @@ def merge_megatron_ranks(rank_states: list[dict], family: str = "llama") -> dict
             hk, kind = "lm_head.weight", "col"
         elif ".attention.query_key_value.weight" in mg_key:
             layer = mg_key.split(".")[2]
-            parts = [rs[mg_key] for rs in rank_states]
-            full = torch.cat(parts, dim=0)
-            # 按 q/k/v 三段拆回（需知道各自行数：从总行数三等分要求 q,k,v 同 hidden；
-            # GQA 下 k/v 行数不同——用“q 行数 = k 行数 + v 行数”的对称假设不成立，
-            # 因此要求调用方传入 shapes；简化：按均分三段，仅支持 MHA）
-            n = full.shape[0] // 3
-            names = ["q_proj", "k_proj", "v_proj"]
-            for j, nm in enumerate(names):
-                hf_state[f"model.layers.{layer}.self_attn.{nm}.weight"] = full[
-                    j * n : (j + 1) * n
-                ].contiguous()
+            if layer not in q_rows:
+                raise KeyError(
+                    f"layer {layer} 缺 attention.dense，无法反推 q 行数拆分 query_key_value"
+                )
+            q_total = q_rows[layer]
+            fused_total = sum(rs[mg_key].shape[0] for rs in rank_states)
+            kv_total, rem = divmod(fused_total - q_total, 2)
+            if rem or kv_total <= 0 or q_total % tp or kv_total % tp:
+                raise ValueError(
+                    f"layer {layer} query_key_value 行数不自洽：fused={fused_total} "
+                    f"q={q_total} tp={tp}，无法按 [q_r;k_r;v_r] 拆分"
+                )
+            qr, kr = q_total // tp, kv_total // tp
+            qps, kps, vps = [], [], []
+            for rs in rank_states:
+                t = rs[mg_key]
+                qps.append(t[:qr])
+                kps.append(t[qr : qr + kr])
+                vps.append(t[qr + kr : qr + 2 * kr])
+            for nm, ps in (("q_proj", qps), ("k_proj", kps), ("v_proj", vps)):
+                hf_state[f"model.layers.{layer}.self_attn.{nm}.weight"] = torch.cat(
+                    ps, dim=0
+                ).contiguous()
             continue
         elif ".mlp.dense_h_to_4h.weight" in mg_key:
             layer = mg_key.split(".")[2]
-            full = torch.cat([rs[mg_key] for rs in rank_states], dim=0)
-            n = full.shape[0] // 2
-            hf_state[f"model.layers.{layer}.mlp.gate_proj.weight"] = full[:n].contiguous()
-            hf_state[f"model.layers.{layer}.mlp.up_proj.weight"] = full[n:].contiguous()
+            # 每 rank 布局 [gate_r; up_r]（对半），分别拼接
+            gate_parts, up_parts = [], []
+            for rs in rank_states:
+                t = rs[mg_key]
+                half = t.shape[0] // 2
+                gate_parts.append(t[:half])
+                up_parts.append(t[half:])
+            hf_state[f"model.layers.{layer}.mlp.gate_proj.weight"] = torch.cat(
+                gate_parts, dim=0
+            ).contiguous()
+            hf_state[f"model.layers.{layer}.mlp.up_proj.weight"] = torch.cat(
+                up_parts, dim=0
+            ).contiguous()
             continue
         elif ".attention.dense.weight" in mg_key:
             layer = mg_key.split(".")[2]

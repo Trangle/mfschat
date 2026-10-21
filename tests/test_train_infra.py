@@ -531,6 +531,110 @@ def t_load_samples_dedup_limit():
         assert len(load_samples(cfg2)) == 2
 
 
+def t_megatron_gqa_roundtrip():
+    try:
+        import torch
+    except ImportError:
+        return "skip"
+    from mfschat.train.parallel.megatron import (
+        convert_hf_to_megatron_ranks,
+        merge_megatron_ranks,
+    )
+
+    # GQA：hidden=32，q 头 4×8=32 行，kv 头 2×8=16 行；intermediate=48
+    g = torch.Generator().manual_seed(3)
+
+    def rnd(*shape):
+        return torch.randn(*shape, generator=g)
+
+    hf = {
+        "model.embed_tokens.weight": rnd(64, 32),
+        "model.norm.weight": rnd(32),
+        "lm_head.weight": rnd(64, 32),
+        "model.layers.0.input_layernorm.weight": rnd(32),
+        "model.layers.0.post_attention_layernorm.weight": rnd(32),
+        "model.layers.0.self_attn.q_proj.weight": rnd(32, 32),
+        "model.layers.0.self_attn.k_proj.weight": rnd(16, 32),
+        "model.layers.0.self_attn.v_proj.weight": rnd(16, 32),
+        "model.layers.0.self_attn.o_proj.weight": rnd(32, 32),
+        "model.layers.0.mlp.gate_proj.weight": rnd(48, 32),
+        "model.layers.0.mlp.up_proj.weight": rnd(48, 32),
+        "model.layers.0.mlp.down_proj.weight": rnd(32, 48),
+    }
+    ranks = convert_hf_to_megatron_ranks(hf, tp_size=2)
+    # 每 rank qkv 布局 [q_r;k_r;v_r] = 16+8+8 = 32 行
+    qkv0 = ranks[0]["transformer.layers.0.attention.query_key_value.weight"]
+    assert qkv0.shape == (32, 32), qkv0.shape
+    assert torch.equal(qkv0[:16], hf["model.layers.0.self_attn.q_proj.weight"][:16])
+    assert torch.equal(qkv0[16:24], hf["model.layers.0.self_attn.k_proj.weight"][:8])
+    assert torch.equal(qkv0[24:32], hf["model.layers.0.self_attn.v_proj.weight"][:8])
+    back = merge_megatron_ranks(ranks)
+    for k, v in hf.items():
+        assert torch.equal(back[k], v), k
+
+
+def t_sft_audio_video_closure():
+    try:
+        import numpy as np
+        import torch  # noqa: F401
+        from transformers import AutoTokenizer
+    except ImportError:
+        return "skip"
+    import glob as _glob
+
+    tok_dirs = _glob.glob("/home/hatch/workspace/_tiny/model")
+    if not tok_dirs:
+        return "skip"
+    from mfschat.data.schema import Message, Role, Sample
+    from mfschat.train.stages.sft import _mm_collator, _sample_media_kind, _tokenize_mm_samples
+
+    tok = AutoTokenizer.from_pretrained(tok_dirs[0])
+    tok.chat_template = "{% for m in messages %}{{ m['content'] }}{% endfor %}"
+    # ---- 音频：pipeline 编码 -> collator 出 input_features
+    from transformers import WhisperFeatureExtractor
+
+    class _Proc:
+        feature_extractor = WhisperFeatureExtractor(feature_size=80, sampling_rate=16000)
+
+    s_audio = Sample(
+        messages=[
+            Message.text(Role.USER, "listen"),
+            Message.text(Role.ASSISTANT, "ok"),
+        ],
+        audios=[{"array": np.zeros(8000, dtype=np.float32), "sampling_rate": 16000}],
+    )
+    assert _sample_media_kind(s_audio) == "audio"
+    feats = _tokenize_mm_samples([s_audio], tok, _Proc(), 512)
+    assert feats and "audios" in feats[0], feats
+    batch = _mm_collator(tok, _Proc())(feats)
+    assert "input_features" in batch, batch.keys()
+    assert batch["input_features"].shape[0] == 1
+    assert batch["input_features"].shape[1] == 80
+    # ---- 视频：pipeline 编码（帧列表）-> 种类识别
+    from PIL import Image
+
+    frames = [Image.new("RGB", (8, 8), (10, 20, 30)) for _ in range(4)]
+    s_video = Sample(
+        messages=[
+            Message.text(Role.USER, "watch"),
+            Message.text(Role.ASSISTANT, "nice"),
+        ],
+        videos=[frames],
+    )
+    assert _sample_media_kind(s_video) == "video"
+    feats_v = _tokenize_mm_samples([s_video], tok, None, 512)
+    assert feats_v and "videos" in feats_v[0], feats_v
+    # 视频 collator：用真实 Qwen2-VL processor（缓存可用时）
+    try:
+        from transformers import AutoProcessor
+
+        proc = AutoProcessor.from_pretrained("Qwen/Qwen2-VL-2B-Instruct")
+    except Exception:
+        return None
+    batch_v = _mm_collator(tok, proc)(feats_v)
+    assert "pixel_values_videos" in batch_v and "video_grid_thw" in batch_v, batch_v.keys()
+
+
 TESTS = [
     ("args 默认值", t_args_defaults),
     ("args from_dict", t_args_from_dict),
@@ -548,6 +652,8 @@ TESTS = [
     ("resume auto 选最新", t_resume_auto),
     ("resume 显式路径", t_resume_explicit_path),
     ("load_samples dedup/limit", t_load_samples_dedup_limit),
+    ("megatron GQA roundtrip", t_megatron_gqa_roundtrip),
+    ("sft 音视频闭环", t_sft_audio_video_closure),
     ("megatron 缺包提示", t_megatron_missing_pkg),
     ("lora 类型归一化", t_lora_ftype_normalize),
     ("lora target 解析", t_lora_target_default_and_list),

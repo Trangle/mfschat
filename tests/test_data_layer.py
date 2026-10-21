@@ -156,7 +156,8 @@ def test_dpo_pairwise_converter():
 def test_pretrain_text_converter():
     conv = get_format("pretrain_text")
     (s,) = conv("hello world")
-    assert s.completion == "hello world" and s.prompt is None
+    # 统一语义：prompt 与 completion 同置（PT stage 读 prompt，IR 语义为 completion）
+    assert s.completion == "hello world" and s.prompt == "hello world"
     (s2,) = conv({"text": "abc"})
     assert s2.completion == "abc"
     with pytest.raises(ValueError, match="row 2"):

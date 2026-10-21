@@ -188,7 +188,7 @@ def pretrain_text_to_samples(obj: Any, *, row_no: int | None = None) -> list[Sam
         raise _err(row_no, "pretrain_text needs a str or {'text': str}")
     if not text.strip():
         raise _err(row_no, "pretrain_text got empty text")
-    return [Sample(prompt=None, completion=text, meta={"format": "pretrain_text"})]
+    return [Sample(prompt=text, completion=text, meta={"format": "pretrain_text"})]
 
 
 # ------------------------------------------------------------- embedding_triplet
@@ -256,3 +256,41 @@ def decision_to_samples(obj: Any, *, row_no: int | None = None) -> list[Sample]:
     if not isinstance(qs, list) or not qs:
         raise _err(row_no, "decision questions must be a non-empty list")
     return [Sample(prompt=str(obj["state"]), meta={"format": "decision", "questions": qs})]
+
+
+# ------------------------------------------------------------- kto / rm / grpo
+@register_format("kto")
+def kto_to_samples(obj: Any, *, row_no: int | None = None) -> list[Sample]:
+    """KTO 样本：{"prompt", "completion", "label"}，label 决定 desirable 侧。"""
+    if not isinstance(obj, dict) or "completion" not in obj or "label" not in obj:
+        raise _err(row_no, "kto needs {'prompt', 'completion', 'label'}")
+    side = [Message.text(Role.ASSISTANT, str(obj["completion"]))]
+    label = bool(obj["label"])
+    return [
+        Sample(
+            prompt=str(obj.get("prompt", "")),
+            chosen=side if label else [],
+            rejected=[] if label else side,
+            meta={"format": "kto", "label": label},
+        )
+    ]
+
+
+@register_format("rm_pairwise")
+def rm_pairwise_to_samples(obj: Any, *, row_no: int | None = None) -> list[Sample]:
+    """RM 偏好对：{"prompt"?, "chosen", "rejected"}（与 dpo_pairwise 同构）。"""
+    samples = dpo_pairwise_to_samples(obj, row_no=row_no)
+    for smp in samples:
+        smp.meta["format"] = "rm_pairwise"
+    return samples
+
+
+@register_format("grpo_prompts")
+def grpo_prompts_to_samples(obj: Any, *, row_no: int | None = None) -> list[Sample]:
+    """GRPO prompt：{"messages": [...]} 或 {"prompt": str}（meta 透传 answer 等）。"""
+    if not isinstance(obj, dict):
+        raise _err(row_no, "grpo_prompts needs a dict")
+    messages: list[Message] = []
+    if isinstance(obj.get("messages"), list):
+        messages = [_message_from_dict(m, row_no) for m in obj["messages"]]
+    return [Sample(messages=messages, prompt=obj.get("prompt"), meta={"format": "grpo_prompts"})]

@@ -19,7 +19,7 @@ import json
 import os
 from typing import Any
 
-from mfschat.data.schema import Message, Role, Sample
+from mfschat.data.schema import Message, Sample
 
 __all__ = [
     "build_config",
@@ -107,23 +107,32 @@ def read_records(data_files: list[str]) -> list[dict]:
     return records
 
 
-_SHAREGPT_ROLE = {"human": "user", "gpt": "assistant", "system": "system"}
-
-
-def _to_messages(objs: list[dict]) -> list[Message]:
-    msgs: list[Message] = []
-    for o in objs:
-        role = o.get("role", "user")
-        content = o.get("content", "")
-        if isinstance(content, list):  # openai content blocks
-            content = "".join(b.get("text", "") for b in content if isinstance(b, dict))
-        msgs.append(Message.text(Role(role), str(content)))
-    return msgs
+_META_EXCLUDE = {
+    "conversations",
+    "messages",
+    "instruction",
+    "input",
+    "output",
+    "text",
+    "prompt",
+    "chosen",
+    "rejected",
+    "completion",
+    "label",
+}
 
 
 def samples_from_records(records: list[dict], format_hint: str = "auto") -> list[Sample]:
-    """record -> Sample IR。format_hint: auto/sharegpt/alpaca/openai_messages/
-    pretrain_text/dpo_pairwise/rm_pairwise/kto/grpo_prompts。"""
+    """record -> Sample IR：统一走 data/formats 注册表（唯一格式实现）。
+
+    本函数只负责两件事：auto 时的格式判别（需区分 kto/rm/dpo 的细粒度
+    规则），以及把 record 的额外键并入 Sample.meta（answer/domain 等
+    业务字段，转换器自带 meta 优先）。
+    format_hint: auto/sharegpt/alpaca/openai_messages/pretrain_text/
+    dpo_pairwise/rm_pairwise/kto/grpo_prompts/embedding_triplet/mm_pair/decision
+    """
+    from mfschat.data.formats import get_format
+
     if format_hint == "auto":
         keys = set(records[0].keys())
         if "conversations" in keys:
@@ -149,109 +158,47 @@ def samples_from_records(records: list[dict], format_hint: str = "auto") -> list
         else:
             raise ValueError(f"无法自动识别数据格式，record keys={sorted(keys)}")
 
+    conv = get_format(format_hint)
     samples: list[Sample] = []
     for r in records:
-        meta = {
-            k: v
-            for k, v in r.items()
-            if k
-            not in (
-                "conversations",
-                "messages",
-                "instruction",
-                "input",
-                "output",
-                "text",
-                "prompt",
-                "chosen",
-                "rejected",
-                "completion",
-                "label",
-            )
-        }
-        if format_hint == "sharegpt":
-            msgs = [
-                Message.text(
-                    Role(_SHAREGPT_ROLE.get(c.get("from", "human"), "user")),
-                    str(c.get("value", "")),
-                )
-                for c in r["conversations"]
-            ]
-            samples.append(Sample(messages=msgs, meta=meta))
-        elif format_hint == "alpaca":
-            user = r["instruction"] + (f"\n{r['input']}" if r.get("input") else "")
-            samples.append(
-                Sample(
-                    messages=[
-                        Message.text(Role.USER, user),
-                        Message.text(Role.ASSISTANT, r["output"]),
-                    ],
-                    meta=meta,
-                )
-            )
-        elif format_hint == "openai_messages":
-            samples.append(Sample(messages=_to_messages(r["messages"]), meta=meta))
-        elif format_hint == "pretrain_text":
-            samples.append(Sample(prompt=str(r["text"]), meta=meta))
-        elif format_hint == "dpo_pairwise":
-            samples.append(
-                Sample(
-                    prompt=str(r.get("prompt", "")),
-                    chosen=_to_messages(r["chosen"])
-                    if isinstance(r["chosen"], list)
-                    else [Message.text(Role.ASSISTANT, str(r["chosen"]))],
-                    rejected=_to_messages(r["rejected"])
-                    if isinstance(r["rejected"], list)
-                    else [Message.text(Role.ASSISTANT, str(r["rejected"]))],
-                    meta=meta,
-                )
-            )
-        elif format_hint == "rm_pairwise":
-            samples.append(
-                Sample(
-                    prompt=str(r.get("prompt", "")),
-                    chosen=[Message.text(Role.ASSISTANT, str(r["chosen"]))],
-                    rejected=[Message.text(Role.ASSISTANT, str(r["rejected"]))],
-                    meta=meta,
-                )
-            )
-        elif format_hint == "kto":
-            side = [Message.text(Role.ASSISTANT, str(r["completion"]))]
-            s = Sample(
-                prompt=str(r.get("prompt", "")),
-                chosen=side if r["label"] else [],
-                rejected=[] if r["label"] else side,
-                meta=meta,
-            )
-            s.meta["label"] = bool(r["label"])
+        extra_meta = {k: v for k, v in r.items() if k not in _META_EXCLUDE}
+        for s in conv(r):
+            merged = dict(s.meta)
+            for k, v in extra_meta.items():
+                merged.setdefault(k, v)
+            s.meta = merged
             samples.append(s)
-        elif format_hint == "grpo_prompts":
-            msgs = _to_messages(r["messages"]) if "messages" in r else []
-            samples.append(Sample(messages=msgs, prompt=r.get("prompt"), meta=meta))
-        elif format_hint == "embedding_triplet":
-            negs = r.get("negatives") or ([r["negative"]] if r.get("negative") else [])
-            m = dict(meta)
-            m["negatives"] = [str(n) for n in negs]
-            samples.append(Sample(prompt=str(r["query"]), completion=str(r["positive"]), meta=m))
-        elif format_hint == "mm_pair":
-            present = [mm for mm in ("image", "audio", "text") if r.get(mm)]
-            m = dict(meta)
-            m["pair"] = present
-            m["refs"] = {mm: r[mm] for mm in present}
-            s = Sample(meta=m)
-            if "image" in present:
-                s.images = [r["image"]]
-            if "audio" in present:
-                s.audios = [r["audio"]]
-            if "text" in present:
-                s.completion = str(r["text"])
-            samples.append(s)
-        elif format_hint == "decision":
-            m = dict(meta)
-            m["questions"] = r["questions"]
-            samples.append(Sample(prompt=str(r["state"]), meta=m))
-        else:
-            raise ValueError(f"未知数据格式: {format_hint}")
+    return samples
+
+
+def load_samples(cfg) -> list[Sample]:
+    """统一数据加载入口（全部 stage 共用）。
+
+    read_records + samples_from_records，再按 data 段做 samples 层后处理：
+    - dedup: true        按 Sample.fingerprint 去重（SampleStore）
+    - shuffle_seed: int  固定种子打乱
+    - max_samples: int   截断上限
+    """
+    import random as _random
+
+    data_cfg = section(cfg, "data")
+    records = read_records(cfg.data_files)
+    samples = samples_from_records(records, data_cfg.get("format"))
+    if data_cfg.get("dedup"):
+        from mfschat.data.samples.store import SampleStore
+
+        store = SampleStore("train")
+        store.ingest(samples)
+        removed = store.dedup()
+        samples = list(store)
+        if removed:
+            print(f"[mfschat] dedup 移除 {removed} 条重复样本，余 {len(samples)}")
+    seed = data_cfg.get("shuffle_seed")
+    if seed is not None and int(seed) >= 0:
+        _random.Random(int(seed)).shuffle(samples)
+    max_samples = data_cfg.get("max_samples")
+    if max_samples:
+        samples = samples[: int(max_samples)]
     return samples
 
 

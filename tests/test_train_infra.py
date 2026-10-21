@@ -493,6 +493,44 @@ def t_resume_explicit_path():
             raise AssertionError("不存在的路径应抛 ValueError")
 
 
+def t_load_samples_dedup_limit():
+    import json as _json
+    import os
+    import tempfile
+
+    from mfschat.train.runner import build_stage_config
+    from mfschat.train.stages._common import load_samples
+
+    def _row(u, a):
+        return _json.dumps(
+            {"messages": [{"role": "user", "content": u}, {"role": "assistant", "content": a}]}
+        )
+
+    rows = "\n".join([_row("hi", "yo"), _row("hi", "yo"), _row("a", "b"), _row("c", "d")]) + "\n"
+    with tempfile.TemporaryDirectory() as d:
+        p = os.path.join(d, "x.jsonl")
+        open(p, "w").write(rows)
+        cfg = build_stage_config(
+            {
+                "stage": "sft",
+                "model": {"model_name_or_path": "m"},
+                "data": {"data_files": [p], "format": "openai_messages", "dedup": True},
+                "train": {"output_dir": "o"},
+            }
+        )
+        got = load_samples(cfg)
+        assert len(got) == 3, len(got)  # 去掉 1 条重复
+        cfg2 = build_stage_config(
+            {
+                "stage": "sft",
+                "model": {"model_name_or_path": "m"},
+                "data": {"data_files": [p], "format": "openai_messages", "max_samples": 2},
+                "train": {"output_dir": "o"},
+            }
+        )
+        assert len(load_samples(cfg2)) == 2
+
+
 TESTS = [
     ("args 默认值", t_args_defaults),
     ("args from_dict", t_args_from_dict),
@@ -509,6 +547,7 @@ TESTS = [
     ("resume 不续训", t_resume_none),
     ("resume auto 选最新", t_resume_auto),
     ("resume 显式路径", t_resume_explicit_path),
+    ("load_samples dedup/limit", t_load_samples_dedup_limit),
     ("megatron 缺包提示", t_megatron_missing_pkg),
     ("lora 类型归一化", t_lora_ftype_normalize),
     ("lora target 解析", t_lora_target_default_and_list),

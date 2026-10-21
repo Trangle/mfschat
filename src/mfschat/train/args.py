@@ -46,6 +46,9 @@ class DataArgs:
     max_length: int = 4096  # 截断长度
     packing: bool = False  # 是否做样本 packing
     num_workers: int = 4  # dataloader worker 数
+    dedup: bool = False  # 按内容指纹去重（samples 层 SampleStore）
+    max_samples: int = 0  # 样本上限（0=不限）
+    shuffle_seed: int = -1  # >=0 时固定种子打乱；-1 不打乱
 
     @classmethod
     def from_dict(cls, d: dict[str, Any]) -> DataArgs:

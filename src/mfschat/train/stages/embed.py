@@ -8,10 +8,9 @@ from __future__ import annotations
 
 from ._common import (
     build_training_args,
+    load_samples,
     load_tokenizer,
     maybe_muon_optimizers,
-    read_records,
-    samples_from_records,
     section,
     train_with_resume,
 )
@@ -45,8 +44,7 @@ def run(cfg: StageConfig) -> None:
     temperature = float(embed_cfg.get("temperature", 0.05))
     mrl_dims = embed_cfg.get("matryoshka_dims")  # list[int] | None
 
-    records = read_records(cfg.data_files)
-    samples = samples_from_records(records, data_cfg.get("format"))
+    samples = load_samples(cfg)
     rows = embed_rows(samples)
     if not rows:
         raise ValueError("无有效 embedding 样本（需要 query/positive）")

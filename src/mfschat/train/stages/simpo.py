@@ -13,11 +13,10 @@ from ._common import (
     build_training_args,
     dpo_rows,
     load_causal_lm,
+    load_samples,
     load_tokenizer,
     maybe_apply_lora,
     maybe_muon_optimizers,
-    read_records,
-    samples_from_records,
     section,
     train_with_resume,
 )
@@ -41,8 +40,7 @@ def run(cfg: StageConfig) -> None:
     gamma: float = float(simpo_cfg.get("gamma", 1.0))
     max_length: int = int(data_cfg.get("max_length", 4096))
 
-    records = read_records(cfg.data_files)
-    samples = samples_from_records(records, data_cfg.get("format", "auto"))
+    samples = load_samples(cfg)
     tokenizer = load_tokenizer(cfg.model_name_or_path, model_cfg)
     rows = dpo_rows(samples, tokenizer)
     if not rows:

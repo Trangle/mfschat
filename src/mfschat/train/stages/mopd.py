@@ -28,13 +28,12 @@ from ._common import (
     build_config,
     build_training_args,
     load_causal_lm,
+    load_samples,
     load_tokenizer,
     maybe_apply_lora,
     maybe_muon_optimizers,
     msgs_to_dicts,
-    read_records,
     render_chat,
-    samples_from_records,
     section,
     train_with_resume,
 )
@@ -140,8 +139,7 @@ def run(cfg: StageConfig) -> None:
     def _get(key, default):
         return mopd_cfg.get(key, opd_cfg.get(key, default))
 
-    records = read_records(cfg.data_files)
-    samples = samples_from_records(records, data_cfg.get("format", "auto"))
+    samples = load_samples(cfg)
     tokenizer = load_tokenizer(cfg.model_name_or_path, model_cfg)
     rows = _mopd_rows(samples, tokenizer, default_domain)
     if not rows:

@@ -12,9 +12,8 @@ from __future__ import annotations
 
 from ._common import (
     build_training_args,
+    load_samples,
     maybe_muon_optimizers,
-    read_records,
-    samples_from_records,
     section,
     train_with_resume,
 )
@@ -92,8 +91,7 @@ def run(cfg: StageConfig) -> None:
     pair_cfg = mm_cfg.get("pair", "image_text")
     mod_a, mod_b = pair_cfg.split("_")
 
-    records = read_records(cfg.data_files)
-    samples = samples_from_records(records, data_cfg.get("format"))
+    samples = load_samples(cfg)
     rows = []
     for s in samples:
         refs = s.meta.get("refs") or {}

@@ -53,12 +53,11 @@ from ._common import (
     build_training_args,
     grpo_rows,
     load_causal_lm,
+    load_samples,
     load_tokenizer,
     maybe_apply_lora,
     maybe_muon_optimizers,
-    read_records,
     require_cuda,
-    samples_from_records,
     section,
     train_with_resume,
 )
@@ -163,8 +162,7 @@ def run(cfg: StageConfig) -> None:
     train_cfg.setdefault("lr", 1e-6)
     train_cfg.setdefault("epochs", 1)
 
-    records = read_records(cfg.data_files)
-    samples = samples_from_records(records, data_cfg.get("format", "auto"))
+    samples = load_samples(cfg)
 
     tokenizer = load_tokenizer(cfg.model_name_or_path, model_cfg)
     rows = grpo_rows(samples, tokenizer)

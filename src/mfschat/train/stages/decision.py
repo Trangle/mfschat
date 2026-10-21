@@ -13,11 +13,10 @@ from __future__ import annotations
 from ._common import (
     build_training_args,
     load_causal_lm,
+    load_samples,
     load_tokenizer,
     maybe_apply_lora,
     maybe_muon_optimizers,
-    read_records,
-    samples_from_records,
     section,
     train_with_resume,
 )
@@ -94,13 +93,11 @@ def run(cfg: StageConfig) -> None:
     from torch.utils.data import Dataset as TorchDataset
     from transformers import Trainer
 
-    data_cfg = section(cfg, "data")
     train_cfg = section(cfg, "train")
     dec_cfg = section(cfg, "decision")
     beta = float(dec_cfg.get("beta", 0.1))
 
-    records = read_records(cfg.data_files)
-    samples = samples_from_records(records, data_cfg.get("format"))
+    samples = load_samples(cfg)
     items = decision_items(samples)
     if not items:
         raise ValueError("无有效决策样本（questions 需带 answer）")
@@ -111,15 +108,13 @@ def run(cfg: StageConfig) -> None:
         tokenizer.pad_token = tokenizer.eos_token
 
     # 每项展开为 len(options) 条序列：full = context + option
+    # 序列构造与 serve.decide 共用 build_option_sequences，保证训推口径一致
+    from mfschat.serve.decide import build_option_sequences
+
     feats = []
     for it in items:
-        ctx_ids = tokenizer(it["context"], add_special_tokens=True)["input_ids"]
-        seqs = []
-        for opt in it["options"]:
-            full = tokenizer(it["context"] + opt, add_special_tokens=True)["input_ids"]
-            if full[: len(ctx_ids)] != ctx_ids:
-                full = ctx_ids + tokenizer(opt, add_special_tokens=False)["input_ids"]
-            seqs.append({"input_ids": full, "opt_len": max(1, len(full) - len(ctx_ids))})
+        built = build_option_sequences(tokenizer, it["context"], it["options"])
+        seqs = [{"input_ids": ids, "opt_len": olen} for ids, olen in built]
         feats.append({"seqs": seqs, "target": it["target"], "rejected": it["rejected"]})
 
     def collator(batch: list[dict]) -> dict:

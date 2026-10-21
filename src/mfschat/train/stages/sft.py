@@ -35,15 +35,14 @@ from ._common import (
     build_training_args,
     load_causal_lm,
     load_processor,
+    load_samples,
     load_tokenizer,
     load_vlm,
     maybe_apply_lora,
     maybe_muon_optimizers,
     msgs_to_dicts,
     pack_tokenized,
-    read_records,
     sample_has_images,
-    samples_from_records,
     section,
     tokenize_sft_example,
     train_with_resume,
@@ -138,8 +137,7 @@ def run(cfg: StageConfig) -> None:
     model_cfg = section(cfg, "model")
     train_cfg = section(cfg, "train")
 
-    records = read_records(cfg.data_files)
-    samples = samples_from_records(records, data_cfg.get("format", "auto"))
+    samples = load_samples(cfg)
     if not samples:
         raise ValueError("无有效 SFT 样本")
 

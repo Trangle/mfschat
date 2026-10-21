@@ -24,6 +24,23 @@ def softmax(xs: list[float]) -> list[float]:
     return [e / s for e in exps]
 
 
+def build_option_sequences(tokenizer, context: str, options: list[str]):
+    """把每个选项拼成 context 的续写序列：返回 [(input_ids, opt_len)]。
+
+    opt_len = 续写 token 数。边界合并兜底：整体编码不是 ctx 前缀时，
+    退化为 ctx_ids + 单独编码的 option。推理（Decider）与训练
+    （decision stage）共用，保证两边打分口径一致。
+    """
+    ctx_ids = tokenizer(context, add_special_tokens=True)["input_ids"]
+    seqs = []
+    for opt in options:
+        full = tokenizer(context + opt, add_special_tokens=True)["input_ids"]
+        if full[: len(ctx_ids)] != ctx_ids:
+            full = ctx_ids + tokenizer(opt, add_special_tokens=False)["input_ids"]
+        seqs.append((full, max(1, len(full) - len(ctx_ids))))
+    return seqs
+
+
 class Decider:
     """加载一个因果 LM 做 logprob 决策。"""
 
@@ -47,20 +64,26 @@ class Decider:
         )
         self.model.eval()
 
+    @classmethod
+    def from_model_tokenizer(cls, model, tokenizer) -> Decider:
+        """用已加载的 model/tokenizer 构造（serve API 复用引擎权重，避免重载）。"""
+        import torch
+
+        obj = cls.__new__(cls)
+        obj._torch = torch
+        obj.model = model
+        obj.tokenizer = tokenizer
+        if obj.tokenizer.pad_token is None:
+            obj.tokenizer.pad_token = obj.tokenizer.eos_token
+        return obj
+
     def option_logprobs(self, context: str, options: list[str]) -> list[float]:
         """每个选项作为 context 续写的序列 logprob（求和）。一次 batch 前向。"""
         torch = self._torch
         tok = self.tokenizer
-        ctx_ids = tok(context, add_special_tokens=True)["input_ids"]
-        seqs, opt_lens = [], []
-        for opt in options:
-            full = tok(context + opt, add_special_tokens=True)["input_ids"]
-            # 边界合并兜底：full 不是 ctx 前缀时退化为 ctx + 单独编码的 option
-            if full[: len(ctx_ids)] != ctx_ids:
-                opt_ids = tok(opt, add_special_tokens=False)["input_ids"]
-                full = ctx_ids + opt_ids
-            seqs.append(full)
-            opt_lens.append(max(1, len(full) - len(ctx_ids)))
+        built = build_option_sequences(tok, context, options)
+        seqs = [b[0] for b in built]
+        opt_lens = [b[1] for b in built]
         maxlen = max(len(s) for s in seqs)
         pad_id = tok.pad_token_id
         input_ids = torch.tensor([[pad_id] * (maxlen - len(s)) + s for s in seqs], dtype=torch.long)

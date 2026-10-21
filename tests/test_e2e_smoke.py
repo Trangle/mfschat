@@ -248,3 +248,28 @@ def test_decide_e2e(tiny_model):
     assert 0.0 <= res["is_cat"]["p_yes"] <= 1.0
     assert 1.0 <= res["sev"]["value"] <= 3.0
     assert abs(sum(res["sev"]["distribution"].values()) - 1.0) < 1e-6
+
+
+def test_api_decide_endpoint(tiny_model):
+    """serve API：/v1/decide 端点（HFEngine 复用权重）。"""
+    pytest.importorskip("fastapi")
+    _, model_dir = tiny_model
+    from fastapi.testclient import TestClient
+
+    from mfschat.serve.api import create_app
+    from mfschat.serve.engines import HFEngine
+
+    engine = HFEngine(model_dir, device_map=None)
+    client = TestClient(create_app(engine))
+    r = client.post(
+        "/v1/decide",
+        json={
+            "state": "the",
+            "questions": [{"name": "next", "type": "choice", "options": [" cat", " dog"]}],
+        },
+    )
+    assert r.status_code == 200, r.text
+    body = r.json()
+    assert body["next"]["selected"] in (" cat", " dog")
+    h = client.get("/health")
+    assert h.status_code == 200

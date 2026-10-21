@@ -42,6 +42,13 @@ class CompletionRequest(BaseModel):
     stream: bool = False
 
 
+class DecideRequest(BaseModel):
+    """System One 零 token 决策请求（非 OpenAI 标准，mfschat 扩展）。"""
+
+    state: str = Field(min_length=1)
+    questions: list[dict[str, Any]] = Field(min_length=1)
+
+
 class ModelInfo(BaseModel):
     id: str
     object: str = "model"
@@ -186,6 +193,23 @@ def create_app(engine: BaseEngine):
                 _sse_chunks(text, req.model, chat=False), media_type="text/event-stream"
             )
         return CompletionResponse(model=req.model, choices=[CompletionChoice(text=text)])
+
+    @app.post("/v1/decide")
+    def decide_ep(req: DecideRequest):
+        """零 token 决策（choice/noul/score）。需要本地 HF 引擎的模型权重。"""
+        from fastapi import HTTPException
+
+        model = getattr(engine, "model", None)
+        tok = getattr(engine, "tokenizer", None)
+        if model is None or tok is None:
+            raise HTTPException(
+                status_code=400,
+                detail="decide 需要 HF 引擎（vllm/sglang 引擎不暴露本地权重）",
+            )
+        from .decide import Decider
+
+        decider = Decider.from_model_tokenizer(model, tok)
+        return decider.decide(req.state, req.questions)
 
     return app
 

@@ -75,14 +75,6 @@ def matryoshka_info_nce(q, p, n=None, temperature: float = 0.05, dims=(64, 128, 
     return torch.stack(losses).mean()
 
 
-class BiEncoder:
-    """双塔向量模型（包装 HF backbone）。不是 nn.Module 子类声明点——
-
-    实际类在 build_biencoder 里动态组装，避免顶层 import torch。
-    这里仅作类型与文档锚点。
-    """
-
-
 def build_biencoder(
     model_name_or_path: str,
     pooling: str = "mean",

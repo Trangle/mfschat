@@ -15,7 +15,7 @@ mfschat/
 │   ├── args.py            超参 dataclass（YAML/CLI 同源）
 │   ├── lora.py            LoRA 装配（finetuning_type 分流，unsloth 可选）
 │   └── chunk_ce.py        分块交叉熵（大词表防 OOM）
-├── serve/                 部署：hf/vllm/sglang 引擎门面 + OpenAI 兼容 API
+├── serve/                 部署：hf/vllm/sglang 引擎门面 + OpenAI 兼容 API + /v1/decide 零 token 决策
 ├── webui/                 训练页面（Gradio 四 tab）
 ├── models/                模型注册表（含国产模型）
 ├── export/                导出：merge-lora / 量化 / GGUF
@@ -52,7 +52,7 @@ trainer 只从 `REWARD_REGISTRY` 按名取 reward 函数；reward 层不知道�
 
 ## 部署
 
-- `InferBackend` 枚举 + 三引擎门面；`mfschat serve` 起 OpenAI 兼容 API（FastAPI + SSE）。
+- `InferBackend` 枚举 + 三引擎门面；`mfschat serve` 起 OpenAI 兼容 API + /v1/decide 零 token 决策（FastAPI + SSE）。
 - 本地部署：GGUF 导出 → llama.cpp / Ollama；多设备：vLLM `--tp` / sglang TP。
 
 ## 依赖管理

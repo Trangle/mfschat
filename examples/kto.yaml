@@ -1,0 +1,20 @@
+# KTO 训练（单条 desirable/undesirable 二元反馈，TRL KTOTrainer）
+# 数据格式：{"prompt", "completion", "label": true/false}
+# 用法：mfschat train --config examples/kto.yaml
+stage: kto
+
+model:
+  model_name_or_path: Qwen/Qwen2.5-7B-Instruct
+  dtype: bfloat16
+
+data:
+  data_files: ["data/kto.jsonl"]
+  format: kto
+  max_length: 2048
+
+train:
+  lr: 5.0e-7
+  epochs: 1
+  batch_size: 4
+  grad_accum: 4
+  output_dir: outputs/kto

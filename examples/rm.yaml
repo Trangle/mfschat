@@ -1,0 +1,20 @@
+# Reward Model 训练（TRL RewardTrainer，偏好对打分）
+# 数据格式：{"prompt", "chosen", "rejected"}
+# 用法：mfschat train --config examples/rm.yaml
+stage: rm
+
+model:
+  model_name_or_path: Qwen/Qwen2.5-7B
+  dtype: bfloat16
+
+data:
+  data_files: ["data/rm_pairs.jsonl"]
+  format: rm_pairwise
+  max_length: 2048
+
+train:
+  lr: 1.0e-5
+  epochs: 1
+  batch_size: 4
+  grad_accum: 4
+  output_dir: outputs/rm

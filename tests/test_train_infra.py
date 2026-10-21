@@ -635,6 +635,66 @@ def t_sft_audio_video_closure():
     assert "pixel_values_videos" in batch_v and "video_grid_thw" in batch_v, batch_v.keys()
 
 
+def t_parallel_dims_ep():
+    from mfschat.train.args import ParallelArgs
+    from mfschat.train.parallel.megatron import megatron_extra_args, parallel_dims
+
+    d = parallel_dims(64, tp=4, pp=2)
+    assert d["dp"] == 8 and d["dims"] == "3D", d
+    d = parallel_dims(64, tp=4, pp=2, cp=2)
+    assert d["dp"] == 4 and d["dims"] == "4D", d
+    d = parallel_dims(64, tp=4, pp=2, cp=2, ep=2)
+    assert d["dp"] == 4 and d["dims"] == "5D" and d["layout"] == "DPxTPxPPxCPxEP", d
+    try:
+        parallel_dims(63, tp=4, pp=2)
+        raise AssertionError("should raise")
+    except ValueError:
+        pass
+    try:
+        parallel_dims(64, tp=4, pp=2, ep=3)  # dp=8 不整除 ep=3
+        raise AssertionError("should raise")
+    except ValueError:
+        pass
+    pa = ParallelArgs(backend="megatron", tp_size=4, pp_size=2, cp_size=2, ep_size=2)
+    args = megatron_extra_args(pa)
+    assert "--expert-model-parallel-size" in args and "2" in args
+    assert "--context-parallel-size" in args
+
+
+def t_train_args_forwarding():
+    try:
+        import transformers  # noqa: F401
+    except ImportError:
+        return "skip"
+    from mfschat.train.runner import build_stage_config
+    from mfschat.train.stages._common import build_training_args, section
+
+    cfg = build_stage_config(
+        {
+            "stage": "sft",
+            "model": {"model_name_or_path": "m"},
+            "data": {"data_files": [], "num_workers": 3},
+            "train": {
+                "output_dir": "o",
+                "optim": "adamw_torch_fused",
+                "lr_scheduler_type": "linear",
+                "weight_decay": 0.1,
+                "gradient_checkpointing": True,
+                "max_steps": 7,
+            },
+            "parallel": {"backend": "none"},
+        }
+    )
+    args = build_training_args(cfg, section(cfg, "train"))
+    assert args.optim == "adamw_torch_fused", args.optim
+    assert args.lr_scheduler_type == "linear"
+    assert args.weight_decay == 0.1
+    assert args.gradient_checkpointing is True
+    assert args.gradient_checkpointing_kwargs == {"use_reentrant": False}
+    assert args.max_steps == 7
+    assert args.dataloader_num_workers == 3  # 回退到 data.num_workers
+
+
 TESTS = [
     ("args 默认值", t_args_defaults),
     ("args from_dict", t_args_from_dict),
@@ -654,6 +714,8 @@ TESTS = [
     ("load_samples dedup/limit", t_load_samples_dedup_limit),
     ("megatron GQA roundtrip", t_megatron_gqa_roundtrip),
     ("sft 音视频闭环", t_sft_audio_video_closure),
+    ("parallel_dims/EP", t_parallel_dims_ep),
+    ("训练参数透传", t_train_args_forwarding),
     ("megatron 缺包提示", t_megatron_missing_pkg),
     ("lora 类型归一化", t_lora_ftype_normalize),
     ("lora target 解析", t_lora_target_default_and_list),

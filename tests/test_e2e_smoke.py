@@ -273,3 +273,61 @@ def test_api_decide_endpoint(tiny_model):
     assert body["next"]["selected"] in (" cat", " dog")
     h = client.get("/health")
     assert h.status_code == 200
+
+
+def test_lfm2_sft(tmp_path):
+    """LFM2（Liquid）架构 SFT 冒烟：transformers 原生 lfm2 走通用加载路径。"""
+    from transformers import Lfm2Config, Lfm2ForCausalLM
+
+    from mfschat.train.runner import run_train
+
+    model_dir = str(tmp_path / "lfm2")
+    cfg_model = Lfm2Config(
+        vocab_size=32,
+        hidden_size=64,
+        intermediate_size=128,
+        num_hidden_layers=2,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        conv_L_cache=8,
+        max_position_embeddings=256,
+    )
+    Lfm2ForCausalLM(cfg_model).save_pretrained(model_dir)
+    tok_dir = os.path.join(os.path.dirname(__file__), "..", "..", "_tiny", "model")
+    if not os.path.isdir(tok_dir):
+        pytest.skip("tiny tokenizer fixture 不存在")
+    from transformers import AutoTokenizer
+
+    AutoTokenizer.from_pretrained(tok_dir).save_pretrained(model_dir)
+    data = str(tmp_path / "sft.jsonl")
+    with open(data, "w") as f:
+        f.write(
+            '{"messages": [{"role": "user", "content": "hi"}, '
+            '{"role": "assistant", "content": "hello"}]}\n'
+        )
+    out = str(tmp_path / "out")
+    cfg_path = str(tmp_path / "lfm2.yaml")
+    with open(cfg_path, "w") as f:
+        f.write(
+            f"""stage: sft
+model:
+  model_name_or_path: {model_dir}
+  dtype: float32
+data:
+  data_files: ["{data}"]
+  format: openai_messages
+  max_length: 128
+train:
+  lr: 1.0e-3
+  epochs: 1
+  batch_size: 1
+  grad_accum: 1
+  output_dir: {out}
+parallel:
+  backend: none
+"""
+        )
+    run_train(cfg_path)
+    assert os.path.isfile(os.path.join(out, "adapter_model.safetensors")) or os.path.isfile(
+        os.path.join(out, "model.safetensors")
+    )

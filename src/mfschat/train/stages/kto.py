@@ -18,6 +18,7 @@ cfg.extra 参数（-> 默认值）：
 from __future__ import annotations
 
 from ._common import (
+    base_args_dict,
     build_config,
     build_training_args,
     kto_rows,
@@ -57,21 +58,7 @@ def run(cfg: StageConfig) -> None:
 
     base_args = build_training_args(cfg, train_cfg)
     kto_kwargs = dict(
-        output_dir=base_args.output_dir,
-        learning_rate=base_args.learning_rate,
-        num_train_epochs=base_args.num_train_epochs,
-        per_device_train_batch_size=base_args.per_device_train_batch_size,
-        gradient_accumulation_steps=base_args.gradient_accumulation_steps,
-        warmup_ratio=getattr(base_args, "warmup_ratio", 0.0),
-        logging_steps=base_args.logging_steps,
-        save_steps=base_args.save_steps,
-        save_total_limit=base_args.save_total_limit,
-        seed=base_args.seed,
-        report_to=base_args.report_to,
-        bf16=base_args.bf16,
-        fp16=base_args.fp16,
-        gradient_checkpointing=base_args.gradient_checkpointing,
-        deepspeed=base_args.deepspeed,
+        **base_args_dict(base_args),
         beta=kto_cfg.get("beta", 0.1),
         desirable_weight=kto_cfg.get("desirable_weight", 1.0),
         undesirable_weight=kto_cfg.get("undesirable_weight", 1.0),

@@ -518,6 +518,45 @@ def build_config(cls, kwargs: dict, label: str):
     return cls(**kept)
 
 
+_BASE_ARG_FIELDS = (
+    "output_dir",
+    "learning_rate",
+    "num_train_epochs",
+    "per_device_train_batch_size",
+    "gradient_accumulation_steps",
+    "warmup_ratio",
+    "lr_scheduler_type",
+    "weight_decay",
+    "max_grad_norm",
+    "logging_steps",
+    "save_steps",
+    "save_total_limit",
+    "seed",
+    "report_to",
+    "bf16",
+    "fp16",
+    "gradient_checkpointing",
+    "gradient_checkpointing_kwargs",
+    "tf32",
+    "max_steps",
+    "dataloader_num_workers",
+    "dataloader_pin_memory",
+    "dataloader_persistent_workers",
+    "deepspeed",
+    "optim",
+)
+
+
+def base_args_dict(base_args, **extra) -> dict:
+    """把基础 TrainingArguments 的通用字段展开为 dict（TRL 配置类共用）。
+
+    stage 私有字段通过 extra 传入（覆盖同名基础字段）。
+    """
+    d = {f: getattr(base_args, f) for f in _BASE_ARG_FIELDS if hasattr(base_args, f)}
+    d.update(extra)
+    return d
+
+
 # ---------------------------------------------------------------- 断点续训
 def resolve_resume_checkpoint(output_dir: str, resume: Any = None) -> str | None:
     """解析 train.resume 配置 -> checkpoint 路径（无则返回 None）.
@@ -604,6 +643,9 @@ def build_training_args(cfg, train_cfg: dict, **overrides):
     report_to = train_cfg.get("report_to", "none")
     if isinstance(report_to, str):
         report_to = [report_to] if report_to != "none" else []
+    num_workers = train_cfg.get("dataloader_num_workers", -1)
+    if num_workers is None or int(num_workers) < 0:
+        num_workers = section(cfg, "data").get("num_workers", 0)
     kwargs = dict(
         output_dir=cfg.output_dir,
         learning_rate=train_cfg.get("lr", 2e-5),
@@ -611,6 +653,9 @@ def build_training_args(cfg, train_cfg: dict, **overrides):
         per_device_train_batch_size=train_cfg.get("batch_size", 1),
         gradient_accumulation_steps=train_cfg.get("grad_accum", 1),
         warmup_ratio=train_cfg.get("warmup_ratio", 0.03),
+        lr_scheduler_type=train_cfg.get("lr_scheduler_type", "cosine"),
+        weight_decay=train_cfg.get("weight_decay", 0.0),
+        max_grad_norm=train_cfg.get("max_grad_norm", 1.0),
         logging_steps=train_cfg.get("logging_steps", 10),
         save_steps=train_cfg.get("save_steps", 500),
         save_total_limit=train_cfg.get("save_total_limit", 3),
@@ -619,9 +664,23 @@ def build_training_args(cfg, train_cfg: dict, **overrides):
         bf16=use_bf16,
         fp16=use_fp16,
         gradient_checkpointing=train_cfg.get("gradient_checkpointing", False),
+        gradient_checkpointing_kwargs=(
+            {"use_reentrant": False} if train_cfg.get("gradient_checkpointing") else None
+        ),
+        torch_compile=train_cfg.get("torch_compile", False),
+        # tf32 仅 CUDA(Ampere+) 有效；CPU 上 TrainingArguments 会直接拒绝
+        tf32=bool(train_cfg.get("tf32", True)) and torch.cuda.is_available(),
         max_steps=train_cfg.get("max_steps", -1),
-        dataloader_num_workers=train_cfg.get("dataloader_num_workers", 0),
+        dataloader_num_workers=int(num_workers),
+        dataloader_pin_memory=train_cfg.get("dataloader_pin_memory", True),
+        dataloader_persistent_workers=bool(
+            train_cfg.get("dataloader_persistent_workers", False) and int(num_workers) > 0
+        ),
     )
+    optim = train_cfg.get("optim", "adamw_torch")
+    if optim and optim != "muon":
+        # muon 由 maybe_muon_optimizers 以实例注入，不走 args.optim
+        kwargs["optim"] = optim
     if ds_config:
         kwargs["deepspeed"] = ds_config
     if fsdp_mode:

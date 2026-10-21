@@ -87,8 +87,16 @@ class TrainArgs:
     grad_accum: int = 8  # 梯度累积步数
     warmup_ratio: float = 0.03
     lr_scheduler_type: str = "cosine"  # cosine / linear / constant
-    optim: str = "adamw_torch"  # adamw_torch / adamw_8bit / paged_adamw_8bit / muon
+    optim: str = "adamw_torch"  # adamw_torch(_fused) / adamw_8bit / paged_adamw_8bit / muon
+    weight_decay: float = 0.0
     max_grad_norm: float = 1.0
+    max_steps: int = -1  # >0 时覆盖 epochs
+    gradient_checkpointing: bool = False  # 省显存（use_reentrant=False）
+    torch_compile: bool = False  # torch.compile 加速（首步编译较慢）
+    tf32: bool = True  # Ampere+ 上开 TF32 matmul
+    dataloader_num_workers: int = -1  # -1=用 data.num_workers；0=主进程加载
+    dataloader_pin_memory: bool = True
+    dataloader_persistent_workers: bool = False  # num_workers>0 时才生效
     deepspeed_config: str = ""  # 留空则按 ParallelArgs 自动生成
     output_dir: str = "outputs"
     logging_steps: int = 10
@@ -128,7 +136,8 @@ class ParallelArgs:
 
     - backend=deepspeed：ZeRO-1/2/3 + 可选 Ulysses 序列并行（ulysses_sp_size>1）
     - backend=fsdp2：PyTorch FSDP2（transformers Trainer fsdp_config）
-    - backend=megatron：4D/5D 并行（TP/PP/DP + 可选 CP/EP），参数直通给 Megatron-LM
+    - backend=megatron：3D/4D/5D 并行（DP×TP×PP 为 3D，+CP 或 EP 为 4D，
+      +CP+EP 为 5D），参数直通给 Megatron-LM
     """
 
     backend: str = "deepspeed"  # deepspeed / fsdp2 / megatron
@@ -140,6 +149,7 @@ class ParallelArgs:
     tp_size: int = 1  # Megatron tensor 并行度
     pp_size: int = 1  # Megatron pipeline 并行度
     cp_size: int = 1  # Megatron context 并行度（>1 时 --context-parallel-size，5D）
+    ep_size: int = 1  # Megatron expert 并行度（MoE，>1 时 --expert-model-parallel-size）
 
     @classmethod
     def from_dict(cls, d: dict[str, Any]) -> ParallelArgs:

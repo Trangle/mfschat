@@ -1,0 +1,30 @@
+# LFM2（Liquid Foundation Models）SFT 示例
+# LFM2 在 transformers 原生支持（架构 lfm2，混合 conv+attention），
+# 走通用 AutoModelForCausalLM 加载路径，无需 trust_remote_code。
+# LFM2-VL 走多模态路径（load_vlm）；老款 LFM 需 model.trust_remote_code: true。
+# 用法：mfschat train --config examples/lfm2_sft.yaml
+stage: sft
+
+model:
+  model_name_or_path: LiquidAI/LFM2-2.6B
+  dtype: bfloat16
+  attn_implementation: flash_attention_2
+
+data:
+  data_files: ["data/sft.jsonl"]
+  format: auto
+  max_length: 4096
+
+lora:
+  finetuning_type: lora
+  lora_rank: 16
+  lora_alpha: 32
+
+train:
+  lr: 2.0e-4
+  epochs: 3
+  batch_size: 4
+  grad_accum: 4
+  optim: adamw_torch_fused
+  gradient_checkpointing: true
+  output_dir: outputs/lfm2-sft

@@ -21,13 +21,54 @@ from __future__ import annotations
 from ..args import ParallelArgs
 
 
+def parallel_dims(
+    world_size: int,
+    tp: int = 1,
+    pp: int = 1,
+    cp: int = 1,
+    ep: int = 1,
+) -> dict[str, int | str]:
+    """校验并行维度组合并算出 DP 度数。
+
+    3D = DP×TP×PP；4D = 3D + CP 或 EP；5D = DP×TP×PP×CP×EP。
+    约束：world_size 必须能被 tp*pp*cp*ep 整除（EP 组在 DP 维内细分，
+    要求 ep <= dp*... 简化按 Megatron 惯例 ep 整除 dp*tp 所在专家并行组；
+    这里做保守校验：ep 必须整除 dp）。
+    """
+    for name, v in (("tp", tp), ("pp", pp), ("cp", cp), ("ep", ep)):
+        if int(v) < 1:
+            raise ValueError(f"{name} 必须 >= 1，got {v}")
+    denom = int(tp) * int(pp) * int(cp)
+    if world_size % denom:
+        raise ValueError(f"world_size={world_size} 不能被 tp*pp*cp={denom} 整除，无法组并行网格")
+    dp = world_size // denom
+    if int(ep) > 1 and dp % int(ep):
+        raise ValueError(f"ep={ep} 必须整除 dp={dp}（专家并行组在 DP 维内划分）")
+    active = ["DP", "TP", "PP"]
+    if int(cp) > 1:
+        active.append("CP")
+    if int(ep) > 1:
+        active.append("EP")
+    return {
+        "dp": dp,
+        "tp": int(tp),
+        "pp": int(pp),
+        "cp": int(cp),
+        "ep": int(ep),
+        "dims": f"{len(active)}D",
+        "layout": "x".join(active),
+    }
+
+
 def megatron_extra_args(parallel: ParallelArgs) -> list[str]:
     """ParallelArgs -> Megatron-LM 原生参数（直通）。
 
     例如 tp_size=4, pp_size=2, ulysses_sp_size=2：
       --tensor-model-parallel-size 4 --pipeline-model-parallel-size 2
       --sequence-parallel
-    cp_size>1 时追加 --context-parallel-size（Megatron 原生 CP，5D）。
+    cp_size>1 时追加 --context-parallel-size（Megatron 原生 CP）；
+    ep_size>1 时追加 --expert-model-parallel-size（MoE 专家并行）。
+    3D=DP×TP×PP，4D=+CP/EP，5D=+CP+EP（见 parallel_dims）。
     """
     if parallel.backend != "megatron":
         raise ValueError(
@@ -44,6 +85,8 @@ def megatron_extra_args(parallel: ParallelArgs) -> list[str]:
         args.append("--sequence-parallel")
     if int(getattr(parallel, "cp_size", 1) or 1) > 1:
         args += ["--context-parallel-size", str(parallel.cp_size)]
+    if int(getattr(parallel, "ep_size", 1) or 1) > 1:
+        args += ["--expert-model-parallel-size", str(parallel.ep_size)]
     return args
 
 

@@ -44,6 +44,7 @@ from ._common import (
     maybe_muon_optimizers,
     msgs_to_dicts,
     pack_to_blocks,
+    resolve_attn_implementation,
     section,
     tokenize_sft_example,
     train_with_resume,
@@ -277,8 +278,12 @@ def run(cfg: StageConfig) -> None:
     # 非 FA 时仅 position 隔离、注意力仍跨样本（打印告警）。
     packing = bool(data_cfg.get("packing")) and not is_mm
     if packing:
-        attn_impl = model_cfg.get("attn_implementation", "auto")
-        if attn_impl not in ("flash_attention_2", "flash_attention_3"):
+        attn_impl = resolve_attn_implementation(model_cfg.get("attn_implementation", "auto"))
+        if attn_impl not in (
+            "flash_attention_2",
+            "flash_attention_3",
+            "flash_attention_4",
+        ):
             print(
                 "[mfschat][sft] 警告：packing 建议配合 attn_implementation="
                 f"flash_attention_2（当前 {attn_impl}），否则注意力仍会跨样本"

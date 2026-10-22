@@ -40,6 +40,7 @@ __all__ = [
     "msgs_to_dicts",
     "sample_has_images",
     "pack_to_blocks",
+    "resolve_attn_implementation",
     "pack_tokenized",
     "read_records",
     "render_chat",
@@ -341,6 +342,122 @@ def pack_to_blocks(examples: list[dict], max_length: int, pad_id: int) -> list[d
 
 
 # ---------------------------------------------------------------- 模型加载
+# ------------------------------------------------------------ 注意力实现选择
+# FA 代际与 GPU 架构绑定：FA2 通用（Ampere 起）、FA3 仅 Hopper
+# （SM90：H100/H200）、FA4 仅 Blackwell（SM100+：B200/GB200）。
+# 配置可写自适应值，由 resolve_attn_implementation 按卡代号解析：
+#   fa-auto        按当前设备 compute capability 选最优可用 FA
+#   fa:<代号>      按目标卡代号选（hopper/blackwell/ampere，或卡名
+#                  h100/b200/a100/4090...），适合配置先行、机器在后
+#   fa2/fa3/fa4    简写；flash_attention_2/3/4、sdpa、eager 原样透传
+_FA_CHAIN: dict[str, list[str]] = {
+    "blackwell": ["flash_attention_4", "flash_attention_2"],
+    "hopper": ["flash_attention_3", "flash_attention_2"],
+    "ampere": ["flash_attention_2"],
+    "legacy": [],
+}
+_CARD_ALIAS: dict[str, str] = {
+    "b200": "blackwell",
+    "gb200": "blackwell",
+    "b300": "blackwell",
+    "gb300": "blackwell",
+    "blackwell": "blackwell",
+    "sm100": "blackwell",
+    "h100": "hopper",
+    "h200": "hopper",
+    "gh200": "hopper",
+    "h800": "hopper",
+    "hopper": "hopper",
+    "sm90": "hopper",
+    "a100": "ampere",
+    "a800": "ampere",
+    "a40": "ampere",
+    "a10": "ampere",
+    "3090": "ampere",
+    "4090": "ampere",
+    "4080": "ampere",
+    "l40": "ampere",
+    "l4": "ampere",
+    "ampere": "ampere",
+    "ada": "ampere",
+    "sm80": "ampere",
+    "sm89": "ampere",  # noqa: E501
+}
+
+
+def _arch_from_capability(major: int) -> str:
+    if major >= 10:
+        return "blackwell"
+    if major == 9:
+        return "hopper"
+    if major == 8:
+        return "ampere"
+    return "legacy"
+
+
+def _fa_available() -> dict[str, bool]:
+    try:
+        from transformers.utils import (
+            is_flash_attn_2_available,
+            is_flash_attn_3_available,
+            is_flash_attn_4_available,
+        )
+
+        return {
+            "flash_attention_2": bool(is_flash_attn_2_available()),
+            "flash_attention_3": bool(is_flash_attn_3_available()),
+            "flash_attention_4": bool(is_flash_attn_4_available()),
+        }
+    except Exception:  # noqa: BLE001
+        return {}
+
+
+def resolve_attn_implementation(value, _capability=None, _available=None) -> str | None:
+    """把 attn 配置解析为 transformers 的 attn_implementation 值。
+
+    非自适应值（None/auto/sdpa/eager/flash_attention_*）原样返回
+    （auto -> None，沿用加载器原语义）；fa2/fa3/fa4 简写展开；
+    fa-auto / fa:<代号> 按架构链选第一个已安装的 FA 包，链空或都
+    没装时：fa-auto 回落 sdpa，fa:<代号>（显式指定目标机）返回链首，
+    交加载器的降级链兜底。_capability/_available 仅供测试注入。
+    """
+    if value is None:
+        return None
+    v = str(value).strip().lower()
+    if v == "auto":
+        return None
+    if v in ("sdpa", "eager", "flash_attention_2", "flash_attention_3", "flash_attention_4"):
+        return v
+    if v in ("fa2", "fa3", "fa4"):
+        return f"flash_attention_{v[-1]}"
+    forced = v.startswith("fa:")
+    if v == "fa-auto" or forced:
+        if forced:
+            arch = _CARD_ALIAS.get(v[3:].strip())
+            if arch is None:
+                raise ValueError(f"未知卡代号: {value}（支持 hopper/blackwell/ampere 或卡名）")
+        else:
+            if _capability is None:
+                try:
+                    import torch
+
+                    _capability = (
+                        torch.cuda.get_device_capability() if torch.cuda.is_available() else None
+                    )
+                except Exception:  # noqa: BLE001
+                    _capability = None
+            arch = _arch_from_capability(_capability[0]) if _capability else "legacy"
+        chain = _FA_CHAIN.get(arch, [])
+        avail = _available if _available is not None else _fa_available()
+        for cand in chain:
+            if avail.get(cand):
+                return cand
+        if forced and chain:
+            return chain[0]
+        return "sdpa"
+    return value
+
+
 def _resolve_dtype(dtype_str: str):
     import torch
 
@@ -387,8 +504,10 @@ def load_causal_lm(model_id: str, model_cfg: dict, parallel_cfg: dict | None = N
         )
 
     dtype = _resolve_dtype(model_cfg.get("dtype", "bfloat16"))
-    attn = model_cfg.get("attn_implementation", "auto")
-    attn = None if attn in (None, "auto") else attn
+    attn_raw = model_cfg.get("attn_implementation", "auto")
+    attn = resolve_attn_implementation(attn_raw)
+    if attn_raw and str(attn_raw).lower().startswith("fa") and attn != attn_raw:
+        print(f"[mfschat] attn 自适应：{attn_raw} -> {attn}")
     base = dict(
         trust_remote_code=model_cfg.get("trust_remote_code", True),
         torch_dtype=dtype,
@@ -419,6 +538,9 @@ def load_vlm(model_id: str, model_cfg: dict):
         torch_dtype=dtype,
         low_cpu_mem_usage=True,
     )
+    attn = resolve_attn_implementation(model_cfg.get("attn_implementation", "auto"))
+    if attn:
+        base["attn_implementation"] = attn
     candidates: list[str] = []
     if model_cfg.get("auto_class"):
         candidates.append(model_cfg["auto_class"])

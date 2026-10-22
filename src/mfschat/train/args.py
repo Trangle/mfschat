@@ -25,7 +25,7 @@ class ModelArgs:
     model_name_or_path: str = ""  # HF hub id 或本地路径
     trust_remote_code: bool = False  # 是否信任远程自定义代码
     dtype: str = "bfloat16"  # float32 / float16 / bfloat16 / auto
-    attn_implementation: str = "auto"  # auto / sdpa / flash_attention_2 / eager
+    attn_implementation: str = "auto"  # auto/sdpa/eager/fa2|3|4/fa-auto/fa:<卡代号>
 
     @classmethod
     def from_dict(cls, d: dict[str, Any]) -> ModelArgs:

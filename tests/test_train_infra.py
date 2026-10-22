@@ -851,6 +851,31 @@ def t_pack_to_blocks():
     assert len(big) == 1 and big[0]["input_ids"] == list(range(8))
 
 
+def t_resolve_attn():
+    from mfschat.train.stages._common import resolve_attn_implementation as r
+
+    all_avail = {"flash_attention_2": True, "flash_attention_3": True, "flash_attention_4": True}
+    # 透传与简写
+    assert r(None) is None and r("auto") is None
+    assert r("sdpa") == "sdpa" and r("flash_attention_2") == "flash_attention_2"
+    assert r("fa3") == "flash_attention_3"
+    # fa-auto 按架构：Blackwell->FA4、Hopper->FA3、Ampere->FA2、无卡->sdpa
+    assert r("fa-auto", _capability=(10, 0), _available=all_avail) == "flash_attention_4"
+    assert r("fa-auto", _capability=(9, 0), _available=all_avail) == "flash_attention_3"
+    assert r("fa-auto", _capability=(8, 6), _available=all_avail) == "flash_attention_2"
+    assert r("fa-auto", _capability=None, _available=all_avail) == "sdpa"
+    # 包缺失时沿链降级：Hopper 无 FA3 包 -> FA2；都没有 -> sdpa
+    only2 = {"flash_attention_2": True}
+    assert r("fa-auto", _capability=(9, 0), _available=only2) == "flash_attention_2"
+    assert r("fa-auto", _capability=(9, 0), _available={}) == "sdpa"
+    # 卡代号：卡名与架构名都认
+    assert r("fa:h100", _available=all_avail) == "flash_attention_3"
+    assert r("fa:B200", _available=all_avail) == "flash_attention_4"
+    assert r("fa:ampere", _available=all_avail) == "flash_attention_2"
+    # 显式代号但本地没包：返回链首（目标机语义），交加载器降级链兜底
+    assert r("fa:hopper", _available={}) == "flash_attention_3"
+
+
 TESTS = [
     ("args 默认值", t_args_defaults),
     ("args from_dict", t_args_from_dict),
@@ -877,6 +902,7 @@ TESTS = [
     ("USP 意图解析", t_usp_intent),
     ("score centering 抵消 drift", t_score_centering_drift),
     ("packing 定长块分组隔离", t_pack_to_blocks),
+    ("attn 按卡代号自适应", t_resolve_attn),
     ("megatron 缺包提示", t_megatron_missing_pkg),
     ("lora 类型归一化", t_lora_ftype_normalize),
     ("lora target 解析", t_lora_target_default_and_list),

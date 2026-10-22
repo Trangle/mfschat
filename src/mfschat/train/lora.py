@@ -95,14 +95,18 @@ def load_quantized_model(model_args, args: LoraArgs):
         model_args.model_name_or_path,
         quantization_config=bnb_cfg,
         trust_remote_code=model_args.trust_remote_code,
-        attn_implementation=None
-        if model_args.attn_implementation == "auto"
-        else model_args.attn_implementation,
+        attn_implementation=_resolve_attn(model_args.attn_implementation),
     )
     tokenizer = AutoTokenizer.from_pretrained(
         model_args.model_name_or_path, trust_remote_code=model_args.trust_remote_code
     )
     return model, tokenizer
+
+
+def _resolve_attn(value):
+    from mfschat.train.stages._common import resolve_attn_implementation
+
+    return resolve_attn_implementation(value)
 
 
 def load_unsloth_model(model_args, args: LoraArgs, max_seq_length: int = 4096):

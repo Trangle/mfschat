@@ -264,7 +264,12 @@ def tokenize_sft_example(msg_dicts: list[dict], tokenizer, max_length: int) -> d
 
 
 def pack_tokenized(examples: list[dict], max_length: int) -> list[dict]:
-    """朴素 packing：把 token 流拼接到 max_length 块（块间加 eos 由调用方保证）."""
+    """朴素 packing：把 token 流拼接到 max_length 块（块间加 eos 由调用方保证）.
+
+    注意：块内跨样本注意力不隔离——仅适用于 PT 的连续语料流语义；
+    SFT 的离散样本 packing 已改走 DataCollatorWithFlattening
+    （见 docs/train_inference_mismatch.md）。
+    """
     packed, cur_ids, cur_labels = [], [], []
     for ex in examples:
         ids, lbs = ex["input_ids"], ex["labels"]

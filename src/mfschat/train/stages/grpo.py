@@ -230,6 +230,13 @@ def run(cfg: StageConfig) -> None:
         vllm_mode=rl_cfg.get("vllm_mode", "colocate"),
         vllm_gpu_memory_utilization=rl_cfg.get("vllm_gpu_memory_utilization", 0.5),
         vllm_tensor_parallel_size=rl_cfg.get("vllm_tensor_parallel_size", 1),
+        # 训练-推理不一致（TIM）校正：TRL 用采样器 logprob 做 IS 校正。
+        # 默认开启（sequence_mask）；量化/异步采样时建议改 token_truncate
+        # 并设 clip 上下界，或叠加 score centering 思路（见 docs/train_inference_mismatch.md）
+        vllm_importance_sampling_correction=rl_cfg.get("vllm_is_correction", True),
+        vllm_importance_sampling_mode=rl_cfg.get("vllm_is_mode", "sequence_mask"),
+        vllm_importance_sampling_clip_max=rl_cfg.get("vllm_is_clip_max"),
+        vllm_importance_sampling_clip_min=rl_cfg.get("vllm_is_clip_min"),
     )
     args = build_config(GRPOConfig, grpo_kwargs, "grpo")
 

@@ -310,5 +310,23 @@ def intent(
     console.print(_json.dumps(result, ensure_ascii=False, indent=2))
 
 
+@app.command()
+def tim_probe(
+    model: str = typer.Option(..., "--model", "-m", help="模型路径"),
+    texts_file: str = typer.Option(..., "--texts", help="文本文件（一行一条）"),
+    trainer_dtype: str = typer.Option("bfloat16", help="训练器精度"),
+    sampler_dtype: str = typer.Option("float16", help="采样器精度"),
+    sampler_quant: str = typer.Option(None, help="采样器量化：int8 / int4（bnb，需 GPU）"),
+):
+    """TIM 探针：量训练器/采样器配置间的逐 token logprob 漂移"""
+    import json as _json
+
+    from mfschat.train.tim_probe import measure_tim
+
+    texts = [line.strip() for line in open(texts_file, encoding="utf-8") if line.strip()]
+    stats = measure_tim(model, texts, trainer_dtype, sampler_dtype, sampler_quant)
+    console.print(_json.dumps(stats, ensure_ascii=False, indent=2))
+
+
 if __name__ == "__main__":
     app()

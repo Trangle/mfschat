@@ -768,6 +768,65 @@ def t_usp_intent():
     assert out["results"][0]["category"] == "订酒店"
 
 
+def t_score_centering_drift():
+    try:
+        import torch
+    except ImportError:
+        return "skip"
+    from mfschat.train.score_centering import (
+        mis_weight,
+        score_centering_loss,
+        tis_weight,
+    )
+
+    torch.manual_seed(0)
+    V, K = 8, 5
+    theta = torch.randn(V) * 0.7
+
+    def expected_grad(sampler_logits, reward, use_sc: bool, weight_fn=None, k=None):
+        """对词表精确枚举 E_q[∇loss]（单步 bandit，A=R 常量奖励）。"""
+        q = torch.softmax(sampler_logits, dim=-1)
+        topk = torch.topk(q, k or K)
+        grads = torch.zeros(V)
+        for y in range(V):
+            th = theta.clone().requires_grad_(True)
+            train_logp = torch.log_softmax(th, dim=-1)
+            if use_sc:
+                loss = score_centering_loss(
+                    train_logp,
+                    torch.log(topk.values),
+                    topk.indices,
+                    torch.tensor(y),
+                    torch.log(q[y]),
+                    torch.tensor(float(reward)),
+                    weight_fn=weight_fn,
+                )
+            else:
+                loss = -float(reward) * train_logp[y]
+            loss.backward()
+            grads += float(q[y]) * th.grad
+        return grads
+
+    delta = torch.tensor([0.9, -0.7, 0.5, 0.0, -0.4, 0.8, -0.2, 0.3])
+    sampler_logits = theta + delta  # 采样器 = 训练器 + 固定扰动（TIM）
+    # 恒定奖励 +1：无信号，纯 drift
+    g_vanilla = expected_grad(sampler_logits, 1.0, use_sc=False)
+    g_sc_full = expected_grad(sampler_logits, 1.0, use_sc=True, k=V)
+    g_sc_topk = expected_grad(sampler_logits, 1.0, use_sc=True)
+    assert g_vanilla.norm() > 0.05, f"drift 应显著存在: {g_vanilla.norm()}"
+    # 全词表头部 = 精确抵消；top-k 近似抵消（残差远小于原始 drift）
+    assert g_sc_full.norm() < 1e-4, f"SC(全) 应精确抵消 drift: {g_sc_full.norm()}"
+    assert g_sc_topk.norm() < g_vanilla.norm() * 0.25, g_sc_topk.norm()
+    # q == p 时 SC == 普通 PG（no-op）
+    g_sc_on = expected_grad(theta, 1.0, use_sc=True)
+    g_pg_on = expected_grad(theta, 1.0, use_sc=False)
+    assert torch.allclose(g_sc_on, g_pg_on, atol=1e-5), (g_sc_on, g_pg_on)
+    # 与 TIS/MIS 复合可跑且有限
+    for wfn in (tis_weight, mis_weight):
+        g = expected_grad(sampler_logits, 1.0, use_sc=True, weight_fn=wfn)
+        assert torch.isfinite(g).all()
+
+
 TESTS = [
     ("args 默认值", t_args_defaults),
     ("args from_dict", t_args_from_dict),
@@ -792,6 +851,7 @@ TESTS = [
     ("RLCD2 评分规则", t_scoring_rules_rlcd2),
     ("RLCD 对比对生成", t_rlcd_pairs),
     ("USP 意图解析", t_usp_intent),
+    ("score centering 抵消 drift", t_score_centering_drift),
     ("megatron 缺包提示", t_megatron_missing_pkg),
     ("lora 类型归一化", t_lora_ftype_normalize),
     ("lora target 解析", t_lora_target_default_and_list),

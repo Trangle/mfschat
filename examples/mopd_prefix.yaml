@@ -1,0 +1,29 @@
+# MOPD² 前缀模式（MiMo-V2.6, arXiv:2610.11959, §5.6）
+# 多轮轨迹（老师 rollout 或 SFT 示范）先展开为逐轮历史前缀，
+# 学生从每个前缀只生成一轮，领域老师在同一历史上做 token 级监督。
+stage: mopd
+model:
+  model_name_or_path: Qwen/Qwen3-8B
+  dtype: bfloat16
+  attn_implementation: fa-auto
+data:
+  data_files: [data/trajectories.jsonl]  # 多轮对话，meta.domain 做路由
+  format: openai_messages
+  max_length: 8192
+mopd:
+  teachers:
+    code: path/to/code-teacher
+    chat: path/to/chat-teacher
+  default_domain: chat
+  prefix_expand: true
+  prefix_source: sft        # teacher = 老师轨迹前缀；sft = 示范数据前缀
+  prefix_max_completion_length: 1024   # 只生成一轮，短于完整 rollout
+  beta: 0.5
+  temperature: 1.0
+train:
+  lr: 1.0e-6
+  epochs: 3
+  batch_size: 8
+  output_dir: out/mopd2-prefix
+parallel:
+  backend: none

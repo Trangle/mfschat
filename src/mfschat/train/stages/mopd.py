@@ -4,6 +4,14 @@
 domain 路由到对应老师，在学生自己的 rollout 上做 OPD 蒸馏
 （MiMo-V2-Flash / DeepSeek-V4 / GLM-5 的能力整合范式）。
 
+MOPD² 对齐（MiMo-V2.6, arXiv:2610.11959, §5.6）：除上面的
+Standard MOPD（学生自主完整 rollout）外，支持 prefix-conditioned
+模式——mopd.prefix_expand=true 时，先用
+data.samples.prefixes.expand_turn_prefixes 把多轮轨迹展开为逐轮
+历史前缀（prefix_source=teacher 为 Teacher-Prefix OPD，=sft 为
+SFT-Prefix OPD），学生从每个前缀只生成一轮、由领域老师在同一
+历史上做 token 级监督。
+
 实现要点（TRL DistillationTrainer 之上）：
 - 数据集行带 "domain" 列（取 sample.meta["domain"]，缺省 default_domain）；
 - 自定义 batch sampler 保证每个 generation batch domain-pure；
@@ -15,6 +23,10 @@ cfg.extra 参数（-> 默认值）：
     mopd.teachers: {domain: 模型路径/HF id}（必填，至少一个）
     mopd.default_domain: str -> "default"（无 domain 样本的归属；也作为
         trainer 初始化时的主 teacher）
+    mopd.prefix_expand: bool -> False（MOPD² 前缀模式）
+    mopd.prefix_source: teacher | sft -> sft（前缀来源标注）
+    mopd.prefix_max_completion_length: int -> 缺省沿用 max_completion_length
+        （前缀模式下学生只生成一轮，通常应更短）
     mopd.beta / temperature / max_completion_length / top_p / top_k /
         min_p / repetition_penalty / use_vllm：同 opd stage
     model.* / data.* / lora.* / train.* / parallel.*：同 opd stage
@@ -137,10 +149,17 @@ def run(cfg: StageConfig) -> None:
         default_domain = next(iter(teachers))
         print(f"[mfschat][mopd] default_domain 缺省，用第一个老师: {default_domain}")
 
-    def _get(key, default):
+    def _get(key, default=None):
         return mopd_cfg.get(key, opd_cfg.get(key, default))
 
     samples = load_samples(cfg)
+    prefix_expand = bool(mopd_cfg.get("prefix_expand"))
+    if prefix_expand:
+        from mfschat.data.samples.prefixes import expand_turn_prefixes
+
+        prefix_source = str(mopd_cfg.get("prefix_source", "sft"))
+        samples = expand_turn_prefixes(samples, prefix_source)
+        print(f"[mfschat][mopd] MOPD² 前缀展开（{prefix_source}）: {len(samples)} 条前缀样本")
     tokenizer = load_tokenizer(cfg.model_name_or_path, model_cfg)
     rows = _mopd_rows(samples, tokenizer, default_domain)
     if not rows:
@@ -170,7 +189,11 @@ def run(cfg: StageConfig) -> None:
         **base_args_dict(base_args),
         beta=float(_get("beta", 0.5)),
         temperature=float(_get("temperature", 1.0)),
-        max_completion_length=int(_get("max_completion_length", 512)),
+        max_completion_length=int(
+            mopd_cfg.get("prefix_max_completion_length", _get("max_completion_length", 512))
+            if prefix_expand
+            else _get("max_completion_length", 512)
+        ),
         top_p=_get("top_p", 1.0),
         top_k=_get("top_k", 0),
         min_p=_get("min_p"),

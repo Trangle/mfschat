@@ -876,6 +876,49 @@ def t_resolve_attn():
     assert r("fa:hopper", _available={}) == "flash_attention_3"
 
 
+def t_expand_turn_prefixes():
+    from mfschat.data.samples.prefixes import expand_turn_prefixes
+    from mfschat.data.schema import Message, Sample
+
+    msgs = [
+        Message.text("system", "s"),
+        Message.text("user", "u1"),
+        Message.text("assistant", "a1"),
+        Message.text("user", "u2"),
+        Message.text("assistant", "a2"),
+        Message.text("user", "u3"),
+        Message.text("assistant", "a3"),
+    ]
+    s = Sample(messages=msgs, meta={"domain": "code"})
+    out = expand_turn_prefixes([s], source="teacher")
+    assert len(out) == 3  # 3 个 assistant 轮 -> 3 个前缀
+    # 前缀 = 对应轮之前的完整历史
+    assert [len(o.messages) for o in out] == [2, 4, 6]
+    assert out[1].messages[-1].text_only() == "u2"
+    assert all(o.messages[-1].role.value != "assistant" for o in out)
+    # meta 继承 domain 并标注轮次/来源；原样本不被改动
+    assert out[2].meta["domain"] == "code"
+    assert [o.meta["prefix_turn"] for o in out] == [0, 1, 2]
+    assert all(o.meta["prefix_source"] == "teacher" for o in out)
+    assert "prefix_turn" not in s.meta
+    # 无 assistant 轮的样本跳过
+    assert expand_turn_prefixes([Sample(messages=msgs[:2])], source="sft") == []
+
+
+def t_rlcd_loo_advantages():
+    from mfschat.train.stages.rlcd import loo_advantages
+
+    # M=1：无组内基线，A = R - KL
+    assert loo_advantages([0.5], [0.1]) == [0.4]
+    # LOO 基线：A_i 用其余条的均值；无 KL 时组内 A 之和为 0 的变形
+    advs = loo_advantages([1.0, 0.0, 0.5], [0.0, 0.0, 0.0])
+    assert abs(advs[0] - 0.75) < 1e-9 and abs(advs[1] + 0.75) < 1e-9
+    assert abs(advs[2] - 0.0) < 1e-9
+    # KL 锚项逐条扣除
+    advs = loo_advantages([1.0, 1.0], [0.2, 0.0])
+    assert abs(advs[0] + 0.2) < 1e-9 and abs(advs[1]) < 1e-9
+
+
 TESTS = [
     ("args 默认值", t_args_defaults),
     ("args from_dict", t_args_from_dict),
@@ -903,6 +946,8 @@ TESTS = [
     ("score centering 抵消 drift", t_score_centering_drift),
     ("packing 定长块分组隔离", t_pack_to_blocks),
     ("attn 按卡代号自适应", t_resolve_attn),
+    ("MOPD² 前缀展开", t_expand_turn_prefixes),
+    ("RLCD LOO 优势", t_rlcd_loo_advantages),
     ("megatron 缺包提示", t_megatron_missing_pkg),
     ("lora 类型归一化", t_lora_ftype_normalize),
     ("lora target 解析", t_lora_target_default_and_list),

@@ -64,7 +64,7 @@ class Decider:
             model_path, trust_remote_code=trust_remote_code, dtype=dtype
         )
         self.model.eval()
-        # RLCD2 校准：显式 temperature 优先；否则自动加载模型目录的 calibration.json
+        # 决策校准：显式 temperature 优先；否则自动加载模型目录的 calibration.json
         self.temperature = 1.0
         if temperature is not None:
             self.temperature = float(temperature)
@@ -120,7 +120,7 @@ class Decider:
                 pos = start + j - 1
                 total += float(logp[i, pos, s[j]])
             out.append(total)
-        # 温度缩放（RLCD2 校准）：T=1 时无操作；概率在 decide() 里由这组值算出
+        # 温度缩放（决策校准）：T=1 时无操作；概率在 decide() 里由这组值算出
         if self.temperature != 1.0:
             out = [v / self.temperature for v in out]
         return out

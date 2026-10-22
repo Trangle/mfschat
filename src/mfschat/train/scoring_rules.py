@@ -1,11 +1,20 @@
-"""RLCD2：严格真值评分规则（strictly proper scoring rules）训练目标。
+"""评分规则训练目标（项目内称 RLCD2；严格真值 scoring rules）。
 
-背景：RLCD 有两条同名线——ICLR'24 的对比蒸馏（Contrastive Distillation，
-数据生成侧，见 cli 的 data rlcd）与 TypeSafe/Jev 的 RLCD
-（Reinforcement Learning from Calibrated Decisions，目标侧）。
-本模块是目标侧的 v2：不再只用对数规则（CE），而是支持一组严格真值
-评分规则及其复合——优化严格真值规则时期望得分当且仅当报告分布等于
-真实分布时最大，天然激励概率校准（而非只追准确率）。
+命名与出处（2026-10-22 核实）：RLCD2 是本项目的内部命名，不是
+已发表论文名，勿当论文引用。已发表的 RLCD 有两篇：对比蒸馏
+（Reinforcement Learning from Contrastive Distillation,
+arXiv:2307.12950，数据生成侧，见 cli 的 data rlcd）与
+calibrated-decisions 线的 OpenJev-RLCD（Gao & Wang,
+arXiv:2609.38850）——本模块的评分规则目标承后者：其 decision
+stage 是该文 §3.1 的空 rationale 特例（直接读出器），完整两
+阶段 Algorithm 1（采样 rationale + 读出打分 + calibrate-then-
+reinforce）见 train/stages/rlcd.py。
+另注意：MiMo-V2.6（arXiv:2610.11959）里带上标 ² 的方法是
+MOPD²（§5.6），与本模块无关。
+
+内容：不再只用对数规则（CE），而是支持一组严格真值评分规则及
+其复合——优化严格真值规则时期望得分当且仅当报告分布等于真实
+分布时最大，天然激励概率校准（而非只追准确率）。
 
 规则（输入为各选项的分数/对数概率 lp，先 softmax 得 p）：
 - log：-log p_y（对数规则，与 CE 等价）
@@ -113,7 +122,8 @@ def fit_temperature(logprobs_list: list[list[float]], targets: list[int], steps:
         return loss
 
     opt.step(closure)
-    temp = float(log_t.exp().item())
+    # 下限 0.05：完美拟合时 T 会冲向 0，Decider 用 T 作除数必须防零
+    temp = max(float(log_t.exp().item()), 0.05)
 
     def probs_of(scale: float):
         return [F.softmax(lp / scale, dim=-1).tolist() for lp, _ in items]

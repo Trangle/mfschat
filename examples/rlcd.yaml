@@ -1,0 +1,25 @@
+# RLCD 两阶段（OpenJev-RLCD, arXiv:2609.38850, Algorithm 1）
+# stage 1 先校准读出；stage 2 改 stage: 2 并填 anchor_model 后强化推理。
+stage: rlcd
+model:
+  model_name_or_path: Qwen/Qwen3-1.7B
+  dtype: bfloat16
+  attn_implementation: fa-auto
+data:
+  data_files: [data/decisions.jsonl]  # decision 格式：state + questions
+  format: decision
+rlcd:
+  stage: 1
+  # anchor_model: out/rlcd-stage1   # stage 2 必填（KL 锚 = stage1 产物）
+  rule: brier            # brier | log
+  num_rationales: 4      # 每题采样 rationale 条数 M
+  beta: 0.04             # KL 锚系数（防 System-One 塌缩）
+  pg_weight: 0.3         # PG 项降权（防淹没读出信号）
+  max_rationale_length: 512
+  calibrate: true
+train:
+  lr: 2.0e-6
+  epochs: 1
+  output_dir: out/rlcd-stage1
+parallel:
+  backend: none

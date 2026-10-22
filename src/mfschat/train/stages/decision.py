@@ -96,7 +96,7 @@ def run(cfg: StageConfig) -> None:
     train_cfg = section(cfg, "train")
     dec_cfg = section(cfg, "decision")
     beta = float(dec_cfg.get("beta", 0.1))
-    # RLCD2：严格真值评分规则（单规则名或 {规则: 权重} 复合）；默认 log（=CE）
+    # 评分规则目标（内部称 RLCD2）：单规则名或 {规则: 权重} 复合；默认 log（=CE）
     rule_spec = dec_cfg.get("rules") or dec_cfg.get("rule", "log")
 
     samples = load_samples(cfg)
@@ -194,7 +194,7 @@ def run(cfg: StageConfig) -> None:
     trainer.save_model(cfg.output_dir)
     tokenizer.save_pretrained(cfg.output_dir)
     if dec_cfg.get("calibrate"):
-        # RLCD2 校准闭环：训练后在训练题上拟合温度，存 calibration.json
+        # 校准闭环：训练后在训练题上拟合温度，存 calibration.json
         # （serve 侧 Decider 会自动加载，decide 输出的概率即校准后概率）
         import json as _json
         import os as _os

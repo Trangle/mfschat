@@ -72,11 +72,97 @@ def resolve_grpo_loss(loss_type: str, importance_sampling_level: str) -> tuple[s
     luspo 强制 sequence 级别。
     """
     lt, isl = loss_type or "grpo", importance_sampling_level or "token"
+    if lt == "grpo_lambda":
+        lt = "grpo"  # TRL 侧用普通 grpo loss，λ 迹加权由 Trainer 子类注入
+    if lt == "igrpo":
+        lt = "grpo"  # iGRPO 是两阶段自反馈包装，loss 本体仍是 GRPO
     if lt == "gspo":
         lt, isl = "grpo", "sequence"
     if lt == "luspo" and isl != "sequence":
         isl = "sequence"
     return lt, isl
+
+
+def _build_lambda_trainer(base_cls, lam: float, gamma: float, style: str):
+    """GRPO-λ 子类：把 (B,) 优势按资格迹权重展开成 (B,T) 逐 token 优势。
+
+    TRL 的 _compute_loss 原生支持 (B,T) 优势（源码注释明示为子类预留）。
+    δ 用组优势近似（论文的 critic-free 近似），γ 默认 1（LLM 后训练）。
+    """
+    if not hasattr(base_cls, "_generate_and_score_completions"):
+        return None
+
+    class _LambdaGRPOTrainer(base_cls):
+        def _generate_and_score_completions(self, inputs):
+            out = super()._generate_and_score_completions(inputs)
+            try:
+                import torch
+
+                from mfschat.train.grpo_lambda import eligibility_weights
+
+                adv = out["advantages"]
+                mask = out["completion_mask"]
+                if adv.dim() != 1:
+                    return out
+                lengths = [int(x) for x in mask.sum(dim=1).tolist()]
+                weights = eligibility_weights(lengths, lam=lam, gamma=gamma, style=style)
+                maxlen = mask.shape[1]
+                w = torch.zeros((len(lengths), maxlen), dtype=adv.dtype, device=adv.device)
+                for i, row in enumerate(weights):
+                    w[i, : len(row)] = torch.tensor(row, dtype=adv.dtype, device=adv.device)
+                out["advantages"] = adv.unsqueeze(1) * w * mask.to(adv.dtype)
+            except Exception as e:  # noqa: BLE001 - 迹加权失败不阻断训练
+                print(f"[mfschat][grpo] GRPO-λ 迹加权失败，降级为普通 GRPO: {e}")
+            return out
+
+    return _LambdaGRPOTrainer
+
+
+def _igrpo_refine_rows(model, tokenizer, rows, adapters, weights, rl_cfg) -> list[dict]:
+    """iGRPO 阶段 1（arXiv:2602.09000）：每条 prompt 采样 G 份草稿，
+    用训练同口径的 reward 选最优，把它作为自反馈拼回 prompt，
+    返回阶段 2（条件化 GRPO）的行。"""
+    import torch
+
+    g = int(rl_cfg.get("num_generations", 8))
+    template = rl_cfg.get("igrpo_template") or (
+        "\n\nHere is one attempt at this problem:\n{draft}\n\n"
+        "Improve on this attempt and give the final solution."
+    )
+    maxlen = int(rl_cfg.get("max_completion_length", 512))
+    temp = float(rl_cfg.get("temperature", 1.0)) or 1.0
+    w = list(weights) if weights else [1.0] * len(adapters)
+    new_rows = []
+    was_training = model.training
+    model.eval()
+    for r in rows:
+        prompt = r["prompt"]
+        ids = tokenizer(prompt, return_tensors="pt")
+        ids = {k: v.to(model.device) for k, v in ids.items()}
+        with torch.no_grad():
+            out = model.generate(
+                **ids,
+                max_new_tokens=maxlen,
+                do_sample=True,
+                temperature=temp,
+                top_p=float(rl_cfg.get("top_p", 1.0)),
+                num_return_sequences=g,
+                pad_token_id=tokenizer.pad_token_id,
+            )
+        plen = ids["input_ids"].shape[1]
+        drafts = [
+            tokenizer.decode(o[plen:], skip_special_tokens=True) for o in out
+        ]
+        scores = [0.0] * len(drafts)
+        for ad, wi in zip(adapters, w, strict=True):
+            vals = ad([prompt] * len(drafts), drafts)
+            scores = [sc + wi * float(v) for sc, v in zip(scores, vals, strict=True)]
+        best = drafts[max(range(len(drafts)), key=lambda i: scores[i])]
+        new_rows.append({**r, "prompt": prompt + template.format(draft=best.strip())})
+    if was_training:
+        model.train()
+    print(f"[mfschat][grpo] iGRPO 阶段 1 完成：{len(new_rows)} 条 prompt 已拼入最优草稿")
+    return new_rows
 
 
 def _make_reward_adapters(reward_names: list[str], reward_kwargs: dict) -> list:
@@ -182,8 +268,19 @@ def run(cfg: StageConfig) -> None:
     print(f"[mfschat][grpo] prompt 数: {len(rows)}")
 
     reward_names = rl_cfg.get("reward_names", ["math_accuracy"])
-    adapters = _make_reward_adapters(reward_names, rl_cfg.get("reward_kwargs", {}) or {})
-    reward_weights = rl_cfg.get("reward_weights")
+    if rl_cfg.get("groupwise"):
+        from ._common import make_groupwise_adapter
+
+        adapters = [
+            make_groupwise_adapter(
+                rl_cfg, int(rl_cfg.get("num_generations", 8)), tokenizer
+            )
+        ]
+        reward_weights = None
+        print("[mfschat][grpo] 组级奖励已启用（GRS/GAR/长度惩罚，见 rl.groupwise）")
+    else:
+        adapters = _make_reward_adapters(reward_names, rl_cfg.get("reward_kwargs", {}) or {})
+        reward_weights = rl_cfg.get("reward_weights")
     if reward_weights:
         weights = [float(reward_weights.get(n, 1.0)) for n in reward_names]
     else:
@@ -222,7 +319,12 @@ def run(cfg: StageConfig) -> None:
         max_prompt_length=data_cfg.get("max_length", 2048),
         log_completions=rl_cfg.get("log_completions", False),
         reward_weights=weights,
-        scale_rewards=rl_cfg.get("scale_rewards", True),
+        scale_rewards=(
+            "none"
+            if (rl_cfg.get("groupwise") or {}).get("quality")
+            and "scale_rewards" not in rl_cfg
+            else rl_cfg.get("scale_rewards", True)
+        ),
         loss_type=loss_type,
         importance_sampling_level=isl,
         mask_truncated_completions=rl_cfg.get("mask_truncated_completions", False),
@@ -241,6 +343,21 @@ def run(cfg: StageConfig) -> None:
     args = build_config(GRPOConfig, grpo_kwargs, "grpo")
 
     trainer_cls = GRPOTrainer
+    if loss_type == "grpo" and rl_cfg.get("loss_type") == "grpo_lambda":
+        lambda_cls = _build_lambda_trainer(
+            trainer_cls,
+            float(rl_cfg.get("grpo_lambda", 0.9)),
+            float(rl_cfg.get("grpo_lambda_gamma", 1.0)),
+            str(rl_cfg.get("grpo_lambda_style", "recent")),
+        )
+        if lambda_cls is None:
+            print("[mfschat][grpo] 当前 trl 不支持 GRPO-λ，降级为普通 GRPO")
+        else:
+            trainer_cls = lambda_cls
+            print(
+                f"[mfschat][grpo] GRPO-λ 已启用（λ={rl_cfg.get('grpo_lambda', 0.9)}, "
+                f"style={rl_cfg.get('grpo_lambda_style', 'recent')}）"
+            )
     if rl_cfg.get("online_filtering"):
         filtered_cls = _build_online_filter_trainer(GRPOTrainer, args.num_generations)
         if filtered_cls is None:
@@ -252,14 +369,24 @@ def run(cfg: StageConfig) -> None:
             trainer_cls = filtered_cls
             print("[mfschat][grpo] DAPO 在线组过滤已启用")
 
-    trainer = trainer_cls(
-        model=model,
-        reward_funcs=adapters,
-        args=args,
-        train_dataset=Dataset.from_list(rows),
-        processing_class=tokenizer,
-        **maybe_muon_optimizers(model, train_cfg),
-    )
-    train_with_resume(trainer, cfg, train_cfg)
+    is_igrpo = rl_cfg.get("loss_type") == "igrpo"
+    rounds = max(1, int(rl_cfg.get("igrpo_rounds", 1))) if is_igrpo else 1
+    trainer = None
+    for rd in range(rounds):
+        if is_igrpo:
+            rows = _igrpo_refine_rows(model, tokenizer, rows, adapters, weights, rl_cfg)
+        trainer = trainer_cls(
+            model=model,
+            reward_funcs=adapters,
+            args=args,
+            train_dataset=Dataset.from_list(rows),
+            processing_class=tokenizer,
+            **maybe_muon_optimizers(model, train_cfg),
+        )
+        if rd == 0:
+            train_with_resume(trainer, cfg, train_cfg)
+        else:
+            trainer.train()
+        model = trainer.model
     trainer.save_model(cfg.output_dir)
     print(f"[mfschat][grpo] 完成，模型已保存到 {cfg.output_dir}")

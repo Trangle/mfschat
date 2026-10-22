@@ -121,9 +121,40 @@ class RLArgs:
     advantage_estimator: str = "grpo"  # grpo / reinforce_plus_plus / remax / rloo
     online_filtering: bool = False  # 是否在线过滤零优势样本（DAPO 式）
     reward_names: list[str] = field(default_factory=list)  # 引用的 reward 函数名
-    reward_weights: list[float] = field(default_factory=list)  # 与 reward_names 一一对应
+    reward_weights: Any = None  # dict[str, float]（按名）或 list[float]（按序）
     kl_coef: float = 0.0  # KL 惩罚系数（GRPO 常用 0）
     temperature: float = 1.0  # rollout 采样温度
+    groupwise: dict = field(default_factory=dict)  # 组级奖励变换（GRS/GAR/长度惩罚）
+    # GRPO 家族（grpo/rloo stage 从 rl 段读，缺字段会让对应功能在 YAML 层不可达）
+    loss_type: str = "grpo"
+    beta: float = 0.0  # KL 系数（TRL beta）
+    epsilon: float = 0.2  # PPO clip 范围
+    importance_sampling_level: str = "token"
+    scale_rewards: Any = True  # bool 或 "group"/"batch"/"none"
+    mask_truncated_completions: bool = False
+    log_completions: bool = False
+    num_iterations: int = 1
+    reward_kwargs: dict = field(default_factory=dict)
+    top_p: float = 1.0
+    top_k: int = 0
+    min_p: float = 0.0
+    repetition_penalty: float = 1.0
+    use_vllm: bool = False
+    vllm_mode: str = "colocate"
+    vllm_gpu_memory_utilization: float = 0.5
+    vllm_tensor_parallel_size: int = 1
+    vllm_is_correction: bool = True
+    vllm_is_mode: str = "sequence_mask"
+    vllm_is_clip_max: float | None = None
+    vllm_is_clip_min: float | None = None
+    grpo_lambda: float = 0.9  # GRPO-λ 资格迹 λ
+    grpo_lambda_gamma: float = 1.0
+    grpo_lambda_style: str = "recent"  # recent / epsilon
+    igrpo_rounds: int = 1  # iGRPO 自反馈草稿轮数
+    igrpo_template: str = (
+        "\n\nHere is one attempt at this problem:\n{draft}\n\n"
+        "Improve on this attempt and give the final solution."
+    )
 
     @classmethod
     def from_dict(cls, d: dict[str, Any]) -> RLArgs:

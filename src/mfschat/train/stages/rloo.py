@@ -36,6 +36,7 @@ from ._common import (
     load_causal_lm,
     load_samples,
     load_tokenizer,
+    make_groupwise_adapter,
     make_reward_adapters,
     maybe_apply_lora,
     maybe_muon_optimizers,
@@ -76,8 +77,15 @@ def run(cfg: StageConfig) -> None:
     print(f"[mfschat][rloo] prompt 数: {len(rows)}")
 
     reward_names = rl_cfg.get("reward_names", ["math_accuracy"])
-    adapters = make_reward_adapters(reward_names, rl_cfg.get("reward_kwargs", {}) or {})
-    reward_weights = rl_cfg.get("reward_weights")
+    if rl_cfg.get("groupwise"):
+        adapters = [
+            make_groupwise_adapter(rl_cfg, int(rl_cfg.get("num_generations", 4)), tokenizer)
+        ]
+        reward_weights = None
+        print("[mfschat][rloo] 组级奖励已启用（GRS/GAR/长度惩罚，见 rl.groupwise）")
+    else:
+        adapters = make_reward_adapters(reward_names, rl_cfg.get("reward_kwargs", {}) or {})
+        reward_weights = rl_cfg.get("reward_weights")
     if reward_weights:
         weights = [float(reward_weights.get(n, 1.0)) for n in reward_names]
     else:

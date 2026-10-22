@@ -39,6 +39,7 @@ __all__ = [
     "maybe_muon_optimizers",
     "msgs_to_dicts",
     "sample_has_images",
+    "make_groupwise_adapter",
     "pack_to_blocks",
     "resolve_attn_implementation",
     "pack_tokenized",
@@ -663,6 +664,107 @@ def make_reward_adapters(reward_names: list[str], reward_kwargs: dict) -> list:
         _adapter.__name__ = f"reward_{name}"
         adapters.append(_adapter)
     return adapters
+
+
+def make_groupwise_adapter(rl_cfg: dict, num_generations: int, tokenizer=None):
+    """组级奖励适配器（MiMo GRS/GAR/组相对长度惩罚，data.rewards.groupwise）。
+
+    rl.groupwise 配置：
+        outcome: 结果 reward 名（必填）
+        sol / beh: rubric 分数 reward 名（可选，两者齐备时走 GRS 乘性合成）
+        quality: GAR 质量因子 reward 名（可选，返回 (0,1]，0=作弊置零）
+        gar_lambda_cap: float -> 3.0
+        length_penalty: dict | bool（组相对长度惩罚参数，见 groupwise.py）
+    返回单个 TRL reward func。批次按 num_generations 连续分组（与
+    TRL 自身的 group reshape 同口径）。GAR 开启时返回的是
+    A^new + 组均值奖励，stage 需配 scale_rewards="none" 才严格等价。
+    """
+    from mfschat.data.rewards import combine_scores, get_reward
+    from mfschat.data.rewards.groupwise import (
+        gar_redistribute,
+        group_length_penalty,
+        grs_combine,
+    )
+
+    gw = dict(rl_cfg.get("groupwise") or {})
+    outcome_name = gw.get("outcome")
+    if not outcome_name:
+        raise ValueError("rl.groupwise.outcome 必填（结果 reward 名）")
+    reward_kwargs = rl_cfg.get("reward_kwargs", {}) or {}
+
+    def comp(name):
+        fn = get_reward(name)
+        kw = dict(reward_kwargs.get(name, {}) or {})
+
+        def _c(prompts, completions, **k):
+            return combine_scores(fn(prompts, completions, **{**kw, **k}))
+
+        return _c
+
+    outcome_fn = comp(outcome_name)
+    sol_fn = comp(gw["sol"]) if gw.get("sol") else None
+    beh_fn = comp(gw["beh"]) if gw.get("beh") else None
+    if (sol_fn is None) != (beh_fn is None):
+        raise ValueError("rl.groupwise 的 sol/beh 必须成对出现（GRS 需要两个 rubric 分）")
+    quality_fn = comp(gw["quality"]) if gw.get("quality") else None
+    lp_cfg = gw.get("length_penalty")
+    lam_cap = float(gw.get("gar_lambda_cap", 3.0))
+    g = max(int(num_generations), 1)
+
+    def _text(c) -> str:
+        if isinstance(c, str):
+            return c
+        if isinstance(c, list):  # 对话式 completion：拼各段 text
+            parts = []
+            for msg in c:
+                content = msg.get("content") if isinstance(msg, dict) else None
+                if isinstance(content, str):
+                    parts.append(content)
+            return "\n".join(parts)
+        return str(c)
+
+    def _adapter(prompts, completions, **kw):
+        n = len(completions)
+        outcome_raw = outcome_fn(prompts, completions, **kw)
+        r = outcome_raw
+        if sol_fn is not None:
+            r = grs_combine(
+                r,
+                sol_fn(prompts, completions, **kw),
+                beh_fn(prompts, completions, **kw),
+            )
+        lengths = None
+        if lp_cfg:
+            if tokenizer is None:
+                raise ValueError("groupwise.length_penalty 需要 tokenizer 计算 token 长度")
+            lengths = [len(tokenizer.encode(_text(c))) for c in completions]
+        quals = quality_fn(prompts, completions, **kw) if quality_fn else None
+        out: list[float] = []
+        for start in range(0, n, g):
+            idx = list(range(start, min(start + g, n)))
+            rg = [r[i] for i in idx]
+            if lp_cfg:
+                params = lp_cfg if isinstance(lp_cfg, dict) else {}
+                rg = group_length_penalty(
+                    rg,
+                    [lengths[i] for i in idx],
+                    pass_mask=[outcome_raw[i] > 0 for i in idx],
+                    min_pass_rate=float(params.get("min_pass_rate", 0.0)),
+                    percentile=float(params.get("percentile", 50.0)),
+                    max_deduction=float(params.get("max_deduction", 0.2)),
+                    delta=float(params.get("delta", 0.1)),
+                    saturation=float(params.get("saturation", 1.0)),
+                    gamma=float(params.get("gamma", 1.0)),
+                )
+            if quals is not None:
+                adv = gar_redistribute(rg, [quals[i] for i in idx], lambda_cap=lam_cap)
+                base = sum(rg) / len(rg)
+                rg = [a + base for a in adv]
+            out.extend(rg)
+        return out
+
+    _adapter.__name__ = "reward_groupwise"
+    return _adapter
 
 
 # ---------------------------------------------------------------- 训练参数

@@ -39,6 +39,7 @@ __all__ = [
     "maybe_muon_optimizers",
     "msgs_to_dicts",
     "sample_has_images",
+    "pack_to_blocks",
     "pack_tokenized",
     "read_records",
     "render_chat",
@@ -285,6 +286,58 @@ def pack_tokenized(examples: list[dict], max_length: int) -> list[dict]:
             {"input_ids": cur_ids, "attention_mask": [1] * len(cur_ids), "labels": cur_labels}
         )
     return packed
+
+
+def pack_to_blocks(examples: list[dict], max_length: int, pad_id: int) -> list[dict]:
+    """定长块 packing（SFT 离散样本版）：样本整体装箱，块间分组隔离。
+
+    理念（与推理上下文一致 + 填满显存 + loss 无污染）：
+    - 样本不拆分：贪心装入 max_length 定长块，装不下开新块；每步
+      显存可预测、块长恒定填满。
+    - 分组 mask：position_ids 在每个样本处重置（0 起）；FA2/FA3 下
+      框架按 position_ids 生成 cu_seqlens 走 varlen，注意力
+      block-diagonal、样本间互不可见。
+    - 锯齿 labels：样本内多轮的 -100/有效交替（tokenize 阶段已生成）
+      原样保留；每个样本的首 token label 强制 -100，切断"用上一样
+      本末 token 预测本样本首 token"的跨样本 loss。
+    - 尾部 pad 自成一段（position 从 0 起）、label -100，不被真实
+      token attend（因果序在后），也不产生 loss。
+    """
+    blocks: list[dict] = []
+    cur_ids: list[int] = []
+    cur_labels: list[int] = []
+    cur_pos: list[int] = []
+
+    def flush():
+        if not cur_ids:
+            return
+        n_pad = max_length - len(cur_ids)
+        # 不带 attention_mask：因果序保证真实 token 不 attend 尾部 pad；
+        # FA2 需靠 position_ids 做 varlen 分组，带 mask 反而会合并分组
+        blocks.append(
+            {
+                "input_ids": cur_ids + [pad_id] * n_pad,
+                "labels": cur_labels + [-100] * n_pad,
+                "position_ids": cur_pos + list(range(n_pad)),
+            }
+        )
+
+    for ex in examples:
+        ids = ex["input_ids"]
+        lbs = list(ex["labels"]) if ex.get("labels") else list(ids)
+        if len(ids) > max_length:  # 单样本超长：截断独占一块
+            ids, lbs = ids[:max_length], lbs[:max_length]
+        if len(cur_ids) + len(ids) > max_length and cur_ids:
+            flush()
+            cur_ids, cur_labels, cur_pos = [], [], []
+        start = len(cur_ids)
+        cur_ids.extend(ids)
+        lbs[0] = -100  # 样本首 token 不产生跨界 loss
+        cur_labels.extend(lbs)
+        cur_pos.extend(range(len(ids)))
+        assert len(cur_ids) == start + len(ids)
+    flush()
+    return blocks
 
 
 # ---------------------------------------------------------------- 模型加载

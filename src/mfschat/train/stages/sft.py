@@ -43,6 +43,7 @@ from ._common import (
     maybe_apply_lora,
     maybe_muon_optimizers,
     msgs_to_dicts,
+    pack_to_blocks,
     section,
     tokenize_sft_example,
     train_with_resume,
@@ -267,11 +268,13 @@ def run(cfg: StageConfig) -> None:
         examples = _tokenize_samples(samples, tokenizer, max_length)
     if not examples:
         raise ValueError("tokenize 后无有效样本（可能全被截断/为空）")
-    # packing：不再预拼接成长序列（旧做法 attention_mask 全 1，后样本会
-    # attend 到前样本——训练/推理上下文分布不一致）。改用 Flattening
-    # collator 在 batch 级拼接：position_ids 按样本重置、边界 label 置
-    # -100；FA2/FA3 下注意力按 position_ids 做 varlen 分隔不跨样本，
-    # 非 FA 时仅 position 隔离（会打印告警）。
+    # packing（定长块 + 分组隔离）：样本整体装入 max_length 定长块
+    # （填满显存、步长可预测）；position_ids 按样本重置，FA2/FA3 按
+    # position_ids 生成 cu_seqlens 走 varlen——注意力 block-diagonal
+    # 不跨样本；样本内多轮 labels 的锯齿（非 assistant 段 -100）保留，
+    # 样本首 token label 置 -100 切断跨界 loss。旧做法（拼长序列 +
+    # attention 全开）会让后样本 attend 前样本，与推理上下文不一致。
+    # 非 FA 时仅 position 隔离、注意力仍跨样本（打印告警）。
     packing = bool(data_cfg.get("packing")) and not is_mm
     if packing:
         attn_impl = model_cfg.get("attn_implementation", "auto")
@@ -280,6 +283,11 @@ def run(cfg: StageConfig) -> None:
                 "[mfschat][sft] 警告：packing 建议配合 attn_implementation="
                 f"flash_attention_2（当前 {attn_impl}），否则注意力仍会跨样本"
             )
+        pad_id = tokenizer.pad_token_id
+        if pad_id is None:
+            pad_id = tokenizer.eos_token_id
+        examples = pack_to_blocks(examples, max_length, pad_id)
+        print(f"[mfschat][sft] packing：{len(examples)} 个定长块（块长 {max_length}）")
     print(f"[mfschat][sft] 样本数: {len(samples)} -> tokenized: {len(examples)}")
 
     if is_mm:
@@ -292,9 +300,9 @@ def run(cfg: StageConfig) -> None:
     if is_mm:
         collator = _mm_collator(tokenizer, processor)
     elif packing:
-        from transformers import DataCollatorWithFlattening
+        from transformers import default_data_collator
 
-        collator = DataCollatorWithFlattening()
+        collator = default_data_collator  # 块已定长，堆叠并透传 position_ids
     else:
         collator = DataCollatorForLanguageModeling(tokenizer, mlm=False)
     trainer = Trainer(

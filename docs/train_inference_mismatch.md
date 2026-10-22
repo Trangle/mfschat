@@ -59,7 +59,7 @@ system prompt/模板与线上服务模板不一致。
 | GRPO / RLOO（HF 采样） | 同进程同权重，TIM 仅来自 generate 的 KV-cache 路径与采样参数；TRL 以 old logprob 比率处理 | 可接受；采样参数（temperature/top_p/top_k）即策略定义的一部分，`rl.*` 中显式配置，不要与线上服务参数混用而不自知 |
 | OPD / MOPD（蒸馏） | 学生 rollout 在训练器内生成，无引擎间 TIM；教师/学生在不同 dtype 时有分布差异 | 注意 `model.dtype` 两侧一致即可 |
 | DPO / RM / KTO（离线） | 行为策略与当前策略的分布差距；负梯度无界问题 | 用 beta 约束 + 参考模型（已有）；数据越旧、偏离越大时优先刷新数据（RLCD/飞轮生成新对）而非加大 epoch |
-| SFT packing | 旧实现把多样本拼成一条序列且 attention_mask 全 1，后样本 attend 前样本（上下文层不一致） | **已修复**：改 `DataCollatorWithFlattening`（position_ids 按样本重置、边界 label -100）；FA2/FA3 下注意力 varlen 分隔不跨样本；非 FA 仅 position 隔离并打印告警。PT 的流式 packing 是语料流语义，保留原实现 |
+| SFT packing | 旧实现把多样本拼成一条序列且 attention_mask 全 1，后样本 attend 前样本（上下文层不一致） | **已修复**：定长块打包 `pack_to_blocks`——样本整体装入 max_length 定长块（填满显存、步长可预测），position_ids 按样本重置，FA2/FA3 按 position_ids 生成 cu_seqlens 走 varlen（注意力 block-diagonal 分组隔离）；样本内多轮 labels 锯齿（非 assistant 段 -100）保留，样本首 token label 置 -100 切断跨界 loss；非 FA 仅 position 隔离并打印告警。PT 的流式 packing 是语料流语义，保留原实现 |
 | 决策（decision/Decider） | 校准温度在训练集内拟合，部署查询分布漂移时 ECE 会退化 | 已知限制：生产中用线上回流样本重拟合 `calibration.json`（飞轮） |
 | embed / embed_mm | 训练用批内负例，服务是全库检索——负例分布不一致 | 已有难负例通道缓解；评测用全库口径（`mfschat embed` 检索评测）而非批内口径 |
 | 量化导出后服务 | INT8/FP8 服务的生成分布与 bf16 训练分布不同，后续若再拿服务日志做训练数据即引入 TIM | 用 tim-probe 先量漂移；回流数据标注生成配置 |

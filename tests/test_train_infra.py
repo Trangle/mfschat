@@ -827,6 +827,30 @@ def t_score_centering_drift():
         assert torch.isfinite(g).all()
 
 
+def t_pack_to_blocks():
+    from mfschat.train.stages._common import pack_to_blocks
+
+    ex = [
+        {"input_ids": [1, 2, 3], "labels": [-100, 2, 3]},  # 锯齿：首段掩码
+        {"input_ids": [4, 5, 6, 7], "labels": [4, -100, 6, 7]},
+        {"input_ids": [8, 9, 10, 11, 12], "labels": [8, 9, 10, 11, 12]},
+    ]
+    blocks = pack_to_blocks(ex, max_length=8, pad_id=0)
+    assert len(blocks) == 2, blocks  # 3+4 装一块（余 1 pad），5 独占一块
+    b1, b2 = blocks
+    assert all(len(b[k]) == 8 for b in blocks for k in ("input_ids", "labels", "position_ids"))
+    assert "attention_mask" not in b1  # FA2 靠 position_ids 分组，不带 mask
+    # position 在样本边界重置；pad 自成一段
+    assert b1["position_ids"] == [0, 1, 2, 0, 1, 2, 3, 0], b1["position_ids"]
+    assert b2["position_ids"] == [0, 1, 2, 3, 4, 0, 1, 2]
+    # 样本首 token label 强制 -100（切断跨界 loss），锯齿其余原样保留
+    assert b1["labels"] == [-100, 2, 3, -100, -100, 6, 7, -100], b1["labels"]
+    assert b2["labels"][:5] == [-100, 9, 10, 11, 12]
+    # 超长单样本截断独占一块
+    big = pack_to_blocks([{"input_ids": list(range(20)), "labels": list(range(20))}], 8, 0)
+    assert len(big) == 1 and big[0]["input_ids"] == list(range(8))
+
+
 TESTS = [
     ("args 默认值", t_args_defaults),
     ("args from_dict", t_args_from_dict),
@@ -852,6 +876,7 @@ TESTS = [
     ("RLCD 对比对生成", t_rlcd_pairs),
     ("USP 意图解析", t_usp_intent),
     ("score centering 抵消 drift", t_score_centering_drift),
+    ("packing 定长块分组隔离", t_pack_to_blocks),
     ("megatron 缺包提示", t_megatron_missing_pkg),
     ("lora 类型归一化", t_lora_ftype_normalize),
     ("lora target 解析", t_lora_target_default_and_list),

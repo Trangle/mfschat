@@ -1,0 +1,34 @@
+# PPO（手写实现，TRL 已移除 PPOTrainer）+ VAPO 变体
+# critic 为独立骨干 + value head，产物存在 <output_dir>/critic/。
+stage: ppo
+model:
+  model_name_or_path: Qwen/Qwen2.5-1.5B
+  dtype: bfloat16
+  attn_implementation: fa-auto
+data:
+  data_files: [data/prompts.jsonl]  # grpo_prompts 格式（只需 prompt）
+  format: grpo_prompts
+rl:
+  reward_names: [math_accuracy]
+  temperature: 1.0
+ppo:
+  beta: 0.04             # token 级 KL 惩罚（对 ref）
+  gamma: 1.0
+  lam: 0.95
+  clip_epsilon: 0.2
+  clip_epsilon_high: 0.28  # Clip-Higher
+  ppo_epochs: 2
+  vf_coef: 0.5
+  max_completion_length: 1024
+  # critic_model: Qwen/Qwen2.5-1.5B   # 缺省与 policy 同路径
+  # vapo: true           # VAPO 变体：解耦 GAE + 长度自适应 λ_policy + value 预训练
+  # vapo_lambda_critic: 1.0
+  # vapo_alpha: 0.05
+  # value_pretrain_steps: 2
+train:
+  lr: 1.0e-5
+  epochs: 1
+  batch_size: 8
+  output_dir: out/ppo
+parallel:
+  backend: none

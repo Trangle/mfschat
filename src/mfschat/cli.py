@@ -280,6 +280,7 @@ def decide(
     model: str = typer.Option(..., "--model", "-m", help="因果 LM 路径"),
     state: str = typer.Option(..., "--state", help="上下文文本"),
     question: list[str] = typer.Option(..., "--question", "-q", help="问题 JSON，可重复"),
+    think: bool = typer.Option(False, "--think", help="RLCD 读出：先采样 rationale 再读分布"),
 ):
     """零 token 决策：mfschat decide -m <path> --state "..." -q '<问题 JSON>'"""
     import json as _json
@@ -288,7 +289,7 @@ def decide(
 
     questions = [_json.loads(q) for q in question]
     decider = Decider(model)
-    result = decider.decide(state, questions)
+    result = decider.decide(state, questions, think=think)
     console.print(_json.dumps(result, ensure_ascii=False, indent=2))
 
 

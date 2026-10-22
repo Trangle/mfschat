@@ -10,12 +10,14 @@ from . import (
     mopd,
     opd,
     orpo,
+    ppo,
     pt,
     rlcd,
     rloo,
     rm,
     sft,
     simpo,
+    treeopsd,
 )
 from .base import STAGE_REGISTRY, StageConfig, register_stage, run_stage
 
@@ -31,6 +33,7 @@ __all__ = [
     "kto",
     "mopd",
     "opd",
+    "ppo",
     "orpo",
     "pt",
     "register_stage",
@@ -38,5 +41,6 @@ __all__ = [
     "rm",
     "run_stage",
     "sft",
+    "treeopsd",
     "simpo",
 ]

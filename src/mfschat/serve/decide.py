@@ -125,7 +125,67 @@ class Decider:
             out = [v / self.temperature for v in out]
         return out
 
-    def decide(self, state: str, questions: list[dict]) -> dict[str, Any]:
+    def think_probs(
+        self,
+        context: str,
+        options: list[str],
+        max_tokens: int = 256,
+        sample_temperature: float = 1.0,
+    ) -> tuple[list[float], str]:
+        """RLCD 读出（think 模式）：采样一条 rationale，读其承诺的分布。
+
+        与 rlcd stage 的读出口径一致：prompt 由 rlcd_prompt 渲染，
+        rationale 采样后截断到 marker，读出 = marker 后选项字母
+        token 上的 softmax 分布（经校准温度缩放）。返回 (probs, rationale)。
+        """
+        import string
+
+        import torch
+
+        from mfschat.train.stages.rlcd import rlcd_prompt
+
+        tok = self.tokenizer
+        prompt = rlcd_prompt(context, options)
+        ids = tok(prompt, return_tensors="pt")
+        ids = {k: v.to(self.model.device) for k, v in ids.items()}
+        with torch.no_grad():
+            out = self.model.generate(
+                **ids,
+                max_new_tokens=max_tokens,
+                do_sample=sample_temperature > 0,
+                temperature=sample_temperature if sample_temperature > 0 else None,
+                pad_token_id=tok.pad_token_id,
+            )
+        gen = tok.decode(out[0][ids["input_ids"].shape[1] :], skip_special_tokens=True)
+        marker = "Answer:"
+        rationale = gen.split(marker)[0].strip() if marker in gen else gen.strip()
+        text = prompt + rationale + ("\n" if rationale else "") + marker
+        enc = tok(text, return_tensors="pt")
+        enc = {k: v.to(self.model.device) for k, v in enc.items()}
+        with torch.no_grad():
+            logits = self.model(**enc).logits[0, -1].float()
+        letter_ids = []
+        for letter in string.ascii_uppercase[: len(options)]:
+            for cand in (letter, f" {letter}"):
+                enc_ids = tok.encode(cand, add_special_tokens=False)
+                if len(enc_ids) == 1:
+                    letter_ids.append(enc_ids[0])
+                    break
+            else:
+                raise ValueError(f"选项字母 {letter} 不是单 token，think 读出不可用")
+        sel = logits[letter_ids]
+        if self.temperature != 1.0:
+            sel = sel / self.temperature
+        probs = torch.softmax(sel, dim=-1).tolist()
+        return probs, rationale
+
+    def decide(
+        self,
+        state: str,
+        questions: list[dict],
+        think: bool = False,
+        think_max_tokens: int = 256,
+    ) -> dict[str, Any]:
         """state: 上下文文本；questions: [{name, type, options?|scale?, prompt?}]。
 
         context 构造：state + question.prompt（默认 "\\n{name}: "）+ 选项续写。
@@ -138,7 +198,10 @@ class Decider:
             context = state + suffix
             if qtype == "choice":
                 options = [str(o) for o in q["options"]]
-                probs = softmax(self.option_logprobs(context, options))
+                if think:
+                    probs, rationale = self.think_probs(context, options, think_max_tokens)
+                else:
+                    probs = softmax(self.option_logprobs(context, options))
                 best = max(range(len(options)), key=lambda i: probs[i])
                 results[name] = {
                     "type": "choice",
@@ -148,7 +211,10 @@ class Decider:
                 }
             elif qtype == "noul":
                 options = [str(q.get("yes", " Yes")), str(q.get("no", " No"))]
-                probs = softmax(self.option_logprobs(context, options))
+                if think:
+                    probs, rationale = self.think_probs(context, options, think_max_tokens)
+                else:
+                    probs = softmax(self.option_logprobs(context, options))
                 results[name] = {
                     "type": "noul",
                     "answer": bool(probs[0] >= 0.5),
@@ -157,7 +223,10 @@ class Decider:
             elif qtype == "score":
                 scale = q.get("scale", [1, 2, 3, 4, 5])
                 options = [f" {v}" for v in scale]
-                probs = softmax(self.option_logprobs(context, options))
+                if think:
+                    probs, rationale = self.think_probs(context, options, think_max_tokens)
+                else:
+                    probs = softmax(self.option_logprobs(context, options))
                 expected = sum(p * float(v) for p, v in zip(probs, scale, strict=True))
                 results[name] = {
                     "type": "score",
@@ -166,4 +235,6 @@ class Decider:
                 }
             else:
                 raise ValueError(f"未知 question type: {qtype!r}（choice/noul/score）")
+            if think:
+                results[name]["rationale"] = rationale
         return results

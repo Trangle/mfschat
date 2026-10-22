@@ -33,7 +33,8 @@ mfschat data flywheel --eval outputs/eval.jsonl --output data/badcase.jsonl
 ## 能力
 
 - **训练**：PT / SFT / LoRA·DoRA·PiSSA·IA3·Prompt/Prefix Tuning（+unsloth 加速）/ QLoRA / DPO（15 种 loss 组合）/ ORPO / SimPO /
-  KTO / RM / GRPO（GSPO/DAPO/vLLM 采样）/ RLOO / OPD / MOPD（多老师蒸馏）/ Muon 优化器
+  KTO / RM / GRPO（GSPO/DAPO/vLLM 采样、GRPO-λ、iGRPO、Groupwise GRS/GAR）/ RLOO /
+  PPO（手写，含 VAPO 变体）/ OPD / MOPD（含 MOPD² 前缀模式）/ TreeOPSD（树后验自蒸馏）/ Muon 优化器
 - **数据四层**：格式组织 → 多模态管道（text/vision/audio/video）→ 样本管理（含飞轮回流）→ reward 计算层
 - **并行**：DeepSpeed ZeRO-1/2/3（+offload/ZeRO++）、FSDP2、Ulysses 序列并行、Megatron 桥接（4D/5D）
 - **部署**：hf / vllm / sglang 引擎门面，OpenAI 兼容 API，离线批量推理（`mfschat infer`），零 token 决策（`mfschat decide`，choice/noul/score），GGUF / AWQ / GPTQ / bnb-4bit 导出，model soup 合并

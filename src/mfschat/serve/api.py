@@ -47,6 +47,7 @@ class DecideRequest(BaseModel):
 
     state: str = Field(min_length=1)
     questions: list[dict[str, Any]] = Field(min_length=1)
+    think: bool = False  # RLCD 读出：先采样 rationale 再读分布
 
 
 class ModelInfo(BaseModel):
@@ -223,7 +224,7 @@ def create_app(engine: BaseEngine):
                 except Exception:
                     temperature = 1.0
         decider = Decider.from_model_tokenizer(model, tok, temperature=temperature)
-        return decider.decide(req.state, req.questions)
+        return decider.decide(req.state, req.questions, think=bool(getattr(req, "think", False)))
 
     return app
 

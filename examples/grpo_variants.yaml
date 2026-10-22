@@ -1,0 +1,34 @@
+# GRPO 新变体速览（在普通 GRPO 配置上改 rl 段即可）
+# 本文件以 GRPO-λ 为例；其余变体见文末注释。
+stage: grpo
+model:
+  model_name_or_path: Qwen/Qwen2.5-1.5B
+  dtype: bfloat16
+  attn_implementation: fa-auto
+data:
+  data_files: [data/prompts.jsonl]
+  format: grpo_prompts
+rl:
+  reward_names: [math_accuracy]
+  num_generations: 8
+  # --- GRPO-λ（arXiv:2510.00194）：资格迹逐 token 优势加权 ---
+  loss_type: grpo_lambda
+  grpo_lambda: 0.9
+  grpo_lambda_style: recent   # recent | epsilon
+  # --- iGRPO（arXiv:2602.09000）：先采样草稿选最优拼回 prompt 再 GRPO ---
+  # loss_type: igrpo
+  # igrpo_rounds: 1
+  # --- Groupwise（MiMo-V2.6 §4.3）：GRS/GAR/组相对长度惩罚 ---
+  # groupwise:
+  #   outcome: math_accuracy       # 结果 reward（必填）
+  #   sol: <rubric reward 名>       # 与 beh 成对出现时走 GRS 乘性合成
+  #   beh: <rubric reward 名>
+  #   quality: <质量因子 reward>   # GAR：(0,1]，0 = 作弊置零
+  #   gar_lambda_cap: 3.0
+  #   length_penalty: {max_deduction: 0.2, delta: 0.1, saturation: 1.0}
+train:
+  lr: 1.0e-6
+  epochs: 1
+  output_dir: out/grpo_lambda
+parallel:
+  backend: none

@@ -1,0 +1,20 @@
+# TreeOPSD（arXiv:2610.23181）：同 prompt 多轨迹共享前缀树，
+# 终局奖励回溯成逐轮信用，Bernoulli 后验教师蒸馏（无 critic/外部教师）。
+# 数据：多轮轨迹（openai_messages/sharegpt），每条带 reward 字段（终局奖励）；
+# 或删掉 reward 并在 treeopsd.reward_name 指定注册 reward。
+stage: treeopsd
+model:
+  model_name_or_path: Qwen/Qwen2.5-1.5B
+  dtype: bfloat16
+  attn_implementation: fa-auto
+data:
+  data_files: [data/trajectories.jsonl]
+  format: openai_messages
+treeopsd:
+  tau: 1.0               # 信用温度：q = 1/2 + V/τ
+train:
+  lr: 1.0e-5
+  epochs: 2              # 序贯 mini-batch 轮数 E（教师冻结，学生多轮逼近）
+  output_dir: out/treeopsd
+parallel:
+  backend: none

@@ -919,6 +919,89 @@ def t_rlcd_loo_advantages():
     assert abs(advs[0] + 0.2) < 1e-9 and abs(advs[1]) < 1e-9
 
 
+def t_groupwise_rewards():
+    from mfschat.data.rewards.groupwise import (
+        gar_redistribute,
+        group_length_penalty,
+        grs_combine,
+    )
+
+    # GRS：失败恒 0，全过按 rubric 分出高下
+    assert grs_combine([1, 0, 1], [0.5, 0.9, 1.0], [0.5, 0.9, 0.8]) == [0.25, 0.0, 0.8]
+    # GAR：质量高的通过者拿走更多正优势，总正优势守恒（未触顶），零均值
+    adv = gar_redistribute([1, 1, 0, 0], [1.0, 0.25, 1.0, 1.0], lambda_cap=10.0)
+    assert abs(sum(adv)) < 1e-9, adv
+    assert adv[0] > adv[1] > 0 > adv[2] == adv[3], adv
+    pos = adv[0] + adv[1]
+    assert abs(pos - 1.0) < 1e-9, pos  # 原组正优势和 = 0.5+0.5
+    # GAR：quality=0 视为作弊置零（变失败者）
+    adv = gar_redistribute([1, 1, 0], [0.0, 1.0, 1.0])
+    assert adv[0] == adv[2] < 0 < adv[1], adv
+    # 长度惩罚：只罚成功且显著超参考长度的；全失败组不动
+    out = group_length_penalty(
+        [1.0, 1.0, 0.0], [100, 300, 50],
+        max_deduction=0.4, delta=0.0, saturation=1.0, gamma=1.0, percentile=50.0,
+    )
+    assert out[0] == 1.0 and out[2] == 0.0 and out[1] < 1.0, out
+    assert group_length_penalty([0.0, 0.0], [10, 999]) == [0.0, 0.0]
+    # 通过率门槛：难题组（通过率 <= A）不罚
+    out = group_length_penalty([1.0, 0.0, 0.0, 0.0], [500, 1, 1, 1], min_pass_rate=0.5)
+    assert out[0] == 1.0
+
+
+def t_grpo_lambda_weights():
+    from mfschat.train.grpo_lambda import eligibility_weights
+
+    # λ=0 时退化：每个 token 权重相等（归一化后全 1）== 普通 GRPO
+    w = eligibility_weights([4], lam=0.0)
+    assert all(abs(x - 1.0) < 1e-9 for x in w[0]), w
+    # recent 迹：早期 token 累积更多未来 TD 误差 -> 权重更大（归一化前单调递减）
+    w = eligibility_weights([4], lam=0.5, normalize=False)[0]
+    assert w[0] > w[1] > w[2] > w[3] == 1.0, w
+    assert abs(w[0] - (1 + 0.5 + 0.25 + 0.125)) < 1e-9
+    # epsilon 迹：tr(t,l)=max((γλ)^l,(γλ)^j)，早期 token 每步有保底
+    we = eligibility_weights([6], lam=0.5, style="epsilon", normalize=False)[0]
+    wr = eligibility_weights([6], lam=0.5, style="recent", normalize=False)[0]
+    assert we[0] == 6.0 and we[2] > wr[2] and we[-1] == wr[-1] == 1.0, (we, wr)
+    # 归一化：行均值 = 1
+    w = eligibility_weights([3, 5], lam=0.9)
+    for row in w:
+        assert abs(sum(row) / len(row) - 1.0) < 1e-9
+
+
+def t_treeopsd_nodes():
+    from mfschat.train.stages.treeopsd import build_turn_nodes
+
+    trajs = [
+        (["a1", "b1"], 1.0),
+        (["a1", "b2"], 0.0),
+        (["a2"], 0.0),
+    ]
+    nodes = {n["prefix"]: n for n in build_turn_nodes(trajs, tau=1.0)}
+    # 组均值 1/3；a1 子树均值 0.5 -> V=1/6；a1b1 均值 1 -> V=2/3
+    assert abs(nodes[("a1",)]["credit"] - (0.5 - 1 / 3)) < 1e-9
+    assert abs(nodes[("a1", "b1")]["credit"] - (1.0 - 1 / 3)) < 1e-9
+    assert abs(nodes[("a2",)]["credit"] - (0.0 - 1 / 3)) < 1e-9
+    assert abs(nodes[("a1", "b1")]["q"] - (0.5 + 2 / 3)) < 1e-9 or nodes[("a1", "b1")]["q"] == 0.99
+    # τ 放大 -> q 向 0.5 收敛
+    nodes2 = {n["prefix"]: n for n in build_turn_nodes(trajs, tau=10.0)}
+    assert abs(nodes2[("a1", "b1")]["q"] - (0.5 + 2 / 30)) < 1e-9
+
+
+def t_ppo_gae():
+    from mfschat.train.stages.ppo import gae
+
+    # λ=0：A_t = δ_t；V=0、末端奖励 1 -> 只有最后一步 δ=1
+    adv, ret = gae([0.0, 0.0, 1.0], [0.0, 0.0, 0.0], gamma=1.0, lam=0.0)
+    assert adv == [0.0, 0.0, 1.0], adv
+    # λ=1, γ=1, V=0：A_t = 未来奖励和
+    adv, ret = gae([0.0, 0.0, 1.0], [0.0, 0.0, 0.0], gamma=1.0, lam=1.0)
+    assert adv == [1.0, 1.0, 1.0], adv
+    # returns = A + V
+    adv, ret = gae([1.0], [0.5], gamma=1.0, lam=0.95)
+    assert abs(ret[0] - (adv[0] + 0.5)) < 1e-9
+
+
 TESTS = [
     ("args 默认值", t_args_defaults),
     ("args from_dict", t_args_from_dict),
@@ -948,6 +1031,10 @@ TESTS = [
     ("attn 按卡代号自适应", t_resolve_attn),
     ("MOPD² 前缀展开", t_expand_turn_prefixes),
     ("RLCD LOO 优势", t_rlcd_loo_advantages),
+    ("groupwise 奖励 GRS/GAR/长度惩罚", t_groupwise_rewards),
+    ("GRPO-λ 资格迹权重", t_grpo_lambda_weights),
+    ("TreeOPSD 轮级信用回溯", t_treeopsd_nodes),
+    ("PPO GAE", t_ppo_gae),
     ("megatron 缺包提示", t_megatron_missing_pkg),
     ("lora 类型归一化", t_lora_ftype_normalize),
     ("lora target 解析", t_lora_target_default_and_list),

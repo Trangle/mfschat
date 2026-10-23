@@ -281,6 +281,12 @@ def decide(
     state: str = typer.Option(..., "--state", help="上下文文本"),
     question: list[str] = typer.Option(..., "--question", "-q", help="问题 JSON，可重复"),
     think: bool = typer.Option(False, "--think", help="RLCD 读出：先采样 rationale 再读分布"),
+    auto_think: bool = typer.Option(
+        False, "--auto-think", help="Read-or-Think 门控：低置信才升级 Think"
+    ),
+    gate_threshold: float = typer.Option(
+        None, "--gate-threshold", help="门控阈值（默认取 calibration.json / 0.9）"
+    ),
 ):
     """零 token 决策：mfschat decide -m <path> --state "..." -q '<问题 JSON>'"""
     import json as _json
@@ -289,8 +295,39 @@ def decide(
 
     questions = [_json.loads(q) for q in question]
     decider = Decider(model)
-    result = decider.decide(state, questions, think=think)
+    result = decider.decide(
+        state, questions, think=think, auto_think=auto_think, gate_threshold=gate_threshold
+    )
     console.print(_json.dumps(result, ensure_ascii=False, indent=2))
+
+
+@app.command()
+def gate_auroc(
+    model: str = typer.Option(..., "--model", "-m", help="因果 LM 路径"),
+    dataset: list[str] = typer.Option(..., "--dataset", "-d", help="decision 格式 jsonl，可重复"),
+    think: bool = typer.Option(False, "--think", help="同时采集 Think 读出并模拟门控收益"),
+    rate: float = typer.Option(0.30, "--rate", help="目标升级率（阈值按此分位标定）"),
+    output: str = typer.Option(None, "--output", "-o", help="把 gate_threshold 写到该 json 文件"),
+):
+    """门控标定：AUROC 选信号 + 分位定阈值（System Switch 配方）。
+
+    mfschat gate-auroc -m <path> -d eval.jsonl [--think] [-o gate.json]
+    """
+    import json as _json
+
+    from mfschat.eval.gate import evaluate_gate
+
+    result = evaluate_gate(model, dataset, think=think, rate=rate)
+    console.print(_json.dumps(result, ensure_ascii=False, indent=2))
+    if output:
+        payload = {
+            "gate_threshold": result["threshold_at_rate"],
+            "gate_signal": result["selected_signal"],
+            "gate_auroc": result["auroc"],
+        }
+        with open(output, "w", encoding="utf-8") as f:
+            _json.dump(payload, f, ensure_ascii=False, indent=2)
+        console.print(f"[green]门控标定已写入 {output}（可合并进 calibration.json）[/green]")
 
 
 @app.command()

@@ -48,6 +48,8 @@ class DecideRequest(BaseModel):
     state: str = Field(min_length=1)
     questions: list[dict[str, Any]] = Field(min_length=1)
     think: bool = False  # RLCD 读出：先采样 rationale 再读分布
+    auto_think: bool = False  # Read-or-Think 门控：低置信才升级 Think
+    gate_threshold: float | None = None  # 门控阈值（缺省走 Decider 解析链）
 
 
 class ModelInfo(BaseModel):
@@ -210,6 +212,7 @@ def create_app(engine: BaseEngine):
         from .decide import Decider
 
         temperature = 1.0
+        gate_threshold = None
         model_path = getattr(engine, "model_path", "")
         if model_path:
             import json
@@ -218,13 +221,22 @@ def create_app(engine: BaseEngine):
             cal_path = os.path.join(model_path, "calibration.json")
             if os.path.isfile(cal_path):
                 try:
-                    temperature = float(
-                        json.load(open(cal_path, encoding="utf-8")).get("temperature", 1.0)
-                    )
+                    cal = json.load(open(cal_path, encoding="utf-8"))
+                    temperature = float(cal.get("temperature", 1.0))
+                    if cal.get("gate_threshold") is not None:
+                        gate_threshold = float(cal["gate_threshold"])
                 except Exception:
                     temperature = 1.0
-        decider = Decider.from_model_tokenizer(model, tok, temperature=temperature)
-        return decider.decide(req.state, req.questions, think=bool(getattr(req, "think", False)))
+        decider = Decider.from_model_tokenizer(
+            model, tok, temperature=temperature, gate_threshold=gate_threshold
+        )
+        return decider.decide(
+            req.state,
+            req.questions,
+            think=bool(getattr(req, "think", False)),
+            auto_think=bool(getattr(req, "auto_think", False)),
+            gate_threshold=getattr(req, "gate_threshold", None),
+        )
 
     return app
 

@@ -8,6 +8,7 @@ from pathlib import Path
 from mfschat.data.formats import converters  # noqa: F401  (触发 @register_format)
 from mfschat.data.formats.registry import (
     FORMAT_REGISTRY,
+    call_converter,
     detect_format,
     get_format,
     register_format,
@@ -16,6 +17,7 @@ from mfschat.data.schema import Sample
 
 __all__ = [
     "FORMAT_REGISTRY",
+    "call_converter",
     "detect_format",
     "get_format",
     "load_file",
@@ -55,6 +57,8 @@ def load_file(path: str | Path, format: str | None = None) -> list[Sample]:
 
     - format=None 时按首条非空对象启发式识别（detect_format），全文统一用该格式；
       pretrain 纯文本行文件建议显式传 format="pretrain_text"。
+    - 记录内的相对外部引用（如 usp_intent 的 schema_path）以记录文件
+      所在目录为基准解析（base_dir 透传给接受该参数的转换器）。
     - 转换失败抛带行号的 ValueError。
     """
     p = Path(path)
@@ -68,7 +72,7 @@ def load_file(path: str | Path, format: str | None = None) -> list[Sample]:
             fmt_name = fmt_name or detect_format(obj)
             converter = get_format(fmt_name)
         try:
-            out = converter(obj, row_no=row_no)
+            out = call_converter(converter, obj, row_no=row_no, base_dir=p.parent)
         except ValueError as e:
             # converter 已带行号；这里补文件名
             raise ValueError(f"{p}: {e}") from None

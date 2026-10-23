@@ -14,6 +14,7 @@
 
 from __future__ import annotations
 
+from pathlib import Path
 from typing import Any
 
 from mfschat.data.formats.registry import register_format
@@ -330,6 +331,50 @@ def normalize_usp_schema(schema: list[dict]) -> list[dict]:
     return out
 
 
+def resolve_usp_schema(
+    obj: dict, *, base_dir: str | Path | None = None, row_no: int | None = None
+) -> list[dict]:
+    """取记录的 USP schema：内嵌 'schema' 优先，否则解析 'schema_path' 外部引用。
+
+    官方 oss 记录可把 schema 放在独立文件里、记录内只留 schema_path
+    （相对路径以 base_dir 为基准——load_file 传记录文件所在目录、
+    stage 加载路径传数据文件所在目录）。schema_path 存在但无法解析
+    （无 base_dir / 文件缺失 / JSON 非法 / 内容不是 schema 列表）一律
+    抛 ValueError 明示原因，绝不静默丢 schema。schema 文件内容接受：
+    schema 列表本身、{"schema": [...]} 包装、或单个类别条目 dict。
+    """
+    import json as _json
+
+    embedded = obj.get("schema")
+    if isinstance(embedded, list) and embedded:
+        return embedded
+    sp = obj.get("schema_path")
+    if not isinstance(sp, str) or not sp:
+        raise _err(row_no, "usp_intent needs 'schema' (embedded) or 'schema_path'")
+    if base_dir is None:
+        raise _err(
+            row_no,
+            f"usp_intent 'schema_path'={sp!r} 是外部文件引用，需要 base_dir 才能解析"
+            "（请经 load_file / load_samples 加载，或给转换器传 base_dir）",
+        )
+    p = Path(sp)
+    if not p.is_absolute():
+        p = Path(base_dir) / p
+    if not p.is_file():
+        raise _err(row_no, f"usp_intent 'schema_path' 文件不存在: {p}")
+    try:
+        data = _json.loads(p.read_text(encoding="utf-8"))
+    except (OSError, _json.JSONDecodeError) as e:
+        raise _err(row_no, f"usp_intent 'schema_path' 读取失败 {p}: {e}") from e
+    if isinstance(data, dict) and isinstance(data.get("schema"), list):
+        data = data["schema"]
+    elif isinstance(data, dict) and (data.get("category") or data.get("name")):
+        data = [data]
+    if not isinstance(data, list) or not data or not all(isinstance(x, dict) for x in data):
+        raise _err(row_no, f"usp_intent 'schema_path' 内容不是 schema 列表: {p}")
+    return data
+
+
 def normalize_usp_results(parsed: Any, schema: list[dict] | None = None) -> list[dict]:
     """解析结果规范化为官方输出形：[{category, args: [实例, ...]}]。
 
@@ -420,22 +465,27 @@ def usp_target_json(obj: dict) -> str:
 
 
 @register_format("usp_intent")
-def usp_intent_to_samples(obj: Any, *, row_no: int | None = None) -> list[Sample]:
+def usp_intent_to_samples(
+    obj: Any, *, row_no: int | None = None, base_dir: str | Path | None = None
+) -> list[Sample]:
     """USP 意图样本，三种输入形：
 
     - 本地：{"text", "schema", "category", "args"} 或 {"results": [...]}；
     - 官方数据集（Xing4.0-29B-Intent-oss）：{"dialogs": [{role, content}],
       "schema": [官方条目], "output": "[{category, args}]" 序列化字符串}。
-      schema 必须内嵌（schema_path 外部文件不在转换器内解析）；文本取
-      dialogs 渲染（多轮按 Human/AI 拼接，单轮取 user 内容）。
+      文本取 dialogs 渲染（多轮按 Human/AI 拼接，单轮取 user 内容）。
+    schema 内嵌于记录，或以 "schema_path" 指向外部文件——后者经
+    resolve_usp_schema 按 base_dir（记录文件所在目录）解析内嵌，
+    解析失败抛错不静默丢弃。直接调本转换器且记录只有 schema_path
+    时必须显式传 base_dir。
     """
     import json as _json
 
-    if not isinstance(obj, dict) or "schema" not in obj:
-        raise _err(row_no, "usp_intent needs {'text'/'dialogs', 'schema', ...}")
-    schema = obj["schema"]
+    if not isinstance(obj, dict) or ("schema" not in obj and "schema_path" not in obj):
+        raise _err(row_no, "usp_intent needs {'text'/'dialogs', 'schema'/'schema_path', ...}")
+    schema = resolve_usp_schema(obj, base_dir=base_dir, row_no=row_no)
     if not isinstance(schema, list) or not schema:
-        raise _err(row_no, "usp_intent needs a non-empty embedded 'schema' list")
+        raise _err(row_no, "usp_intent needs a non-empty 'schema' list")
     if "dialogs" in obj and "output" in obj:
         turns = []
         for d in obj["dialogs"]:
@@ -465,6 +515,8 @@ def usp_intent_to_samples(obj: Any, *, row_no: int | None = None) -> list[Sample
             row_no,
             "usp_intent needs {'text', 'category'/'results'} or official {'dialogs', 'output'}",
         )
+    if isinstance(obj.get("schema_path"), str) and obj["schema_path"]:
+        meta["schema_path"] = obj["schema_path"]  # schema 来源留痕（外部引用时）
     prompt = render_usp_prompt(text, schema)
     return [
         Sample(

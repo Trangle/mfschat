@@ -7,12 +7,32 @@
 
 from __future__ import annotations
 
+import inspect
 from collections.abc import Callable
 from typing import Any
 
 from mfschat.data.schema import Sample
 
 ConverterFn = Callable[..., list[Sample]]
+
+
+def call_converter(
+    fn: ConverterFn,
+    obj: Any,
+    *,
+    row_no: int | None = None,
+    base_dir: Any = None,
+) -> list[Sample]:
+    """调用转换器：row_no 恒传；base_dir 仅当转换器签名接受时才传。
+
+    base_dir 是记录文件所在目录，供需要解析相对外部引用的转换器
+    使用（如 usp_intent 的 schema_path）；不接受该参数的转换器
+    调用方式与从前完全一致。
+    """
+    kwargs: dict[str, Any] = {"row_no": row_no}
+    if base_dir is not None and "base_dir" in inspect.signature(fn).parameters:
+        kwargs["base_dir"] = base_dir
+    return fn(obj, **kwargs)
 
 
 class FormatRegistry:
@@ -80,7 +100,7 @@ def detect_format(obj: Any) -> str:
         return "embedding_triplet"
     if ("image" in keys or "audio" in keys) and "text" in keys:
         return "mm_pair"
-    if "schema" in keys and (
+    if ("schema" in keys or "schema_path" in keys) and (
         "category" in keys or "results" in keys or ("output" in keys and "dialogs" in keys)
     ):
         return "usp_intent"

@@ -86,25 +86,36 @@ def require_cuda(what: str) -> None:
 
 # ---------------------------------------------------------------- 数据读取
 def read_records(data_files: list[str]) -> list[dict]:
-    """读取 jsonl / json 数据文件为 record 列表."""
+    """读取 jsonl / json 数据文件为 record 列表.
+
+    每条 dict record 打上保留键 "__source_file__"（来源文件路径），
+    供 samples_from_records 给转换器提供 base_dir（解析记录内的相对
+    外部引用，如 usp_intent 的 schema_path）；该键在 _META_EXCLUDE
+    中，不会漏进 Sample.meta。
+    """
     records: list[dict] = []
     for path in data_files:
         if not os.path.exists(path):
             raise FileNotFoundError(f"数据文件不存在: {path}")
+        file_records: list = []
         with open(path, encoding="utf-8") as f:
             if path.endswith(".jsonl"):
                 for ln, line in enumerate(f, 1):
                     line = line.strip()
                     if line:
                         try:
-                            records.append(json.loads(line))
+                            file_records.append(json.loads(line))
                         except json.JSONDecodeError as e:
                             raise ValueError(f"{path}:{ln} JSON 解析失败: {e}") from e
             else:
                 data = json.load(f)
                 if isinstance(data, dict) and "data" in data:
                     data = data["data"]
-                records.extend(data)
+                file_records = list(data)
+        for r in file_records:
+            if isinstance(r, dict):
+                r.setdefault("__source_file__", path)
+            records.append(r)
     if not records:
         raise ValueError("数据文件为空，未读到任何样本")
     return records
@@ -122,6 +133,7 @@ _META_EXCLUDE = {
     "rejected",
     "completion",
     "label",
+    "__source_file__",  # read_records 的来源标记，只用于 base_dir 解析
 }
 
 
@@ -134,7 +146,7 @@ def samples_from_records(records: list[dict], format_hint: str = "auto") -> list
     format_hint: auto/sharegpt/alpaca/openai_messages/pretrain_text/
     dpo_pairwise/rm_pairwise/kto/grpo_prompts/embedding_triplet/mm_pair/decision
     """
-    from mfschat.data.formats import get_format
+    from mfschat.data.formats import call_converter, get_format
 
     if format_hint == "auto":
         keys = set(records[0].keys())
@@ -154,7 +166,7 @@ def samples_from_records(records: list[dict], format_hint: str = "auto") -> list
             format_hint = "mm_pair"
         elif {"state", "questions"} <= keys:
             format_hint = "decision"
-        elif "schema" in keys and (
+        elif ("schema" in keys or "schema_path" in keys) and (
             "category" in keys or "results" in keys or ("output" in keys and "dialogs" in keys)
         ):
             format_hint = "usp_intent"
@@ -169,7 +181,9 @@ def samples_from_records(records: list[dict], format_hint: str = "auto") -> list
     samples: list[Sample] = []
     for r in records:
         extra_meta = {k: v for k, v in r.items() if k not in _META_EXCLUDE}
-        for s in conv(r):
+        src = r.get("__source_file__") if isinstance(r, dict) else None
+        base_dir = os.path.dirname(os.path.abspath(src)) if src else None
+        for s in call_converter(conv, r, base_dir=base_dir):
             merged = dict(s.meta)
             for k, v in extra_meta.items():
                 merged.setdefault(k, v)

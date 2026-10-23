@@ -297,54 +297,181 @@ def grpo_prompts_to_samples(obj: Any, *, row_no: int | None = None) -> list[Samp
 
 
 # ------------------------------------------------------------- USP 意图解析（Xing 式）
+def normalize_usp_schema(schema: list[dict]) -> list[dict]:
+    """Schema 规范化：官方（TeleChat-USP / Xing4.0-29B-Intent）与本地键名统一。
+
+    官方 schema_description 条目：{"category", "category_description",
+    "args": [{"name", "description"}]}；本地旧式：{"name", "description",
+    "args": ["字段名"]}。统一输出本地内部形：
+    {"name", "description", "args": [{"name", "description"}]}。
+    """
+    out: list[dict] = []
+    for cat in schema or []:
+        if not isinstance(cat, dict):
+            continue
+        name = cat.get("name") or cat.get("category")
+        if not name:
+            continue
+        args = []
+        for a in cat.get("args") or []:
+            if isinstance(a, str):
+                args.append({"name": a, "description": ""})
+            elif isinstance(a, dict) and a.get("name"):
+                args.append(
+                    {"name": str(a["name"]), "description": str(a.get("description", ""))}
+                )
+        out.append(
+            {
+                "name": str(name),
+                "description": str(cat.get("description") or cat.get("category_description") or ""),
+                "args": args,
+            }
+        )
+    return out
+
+
+def normalize_usp_results(parsed: Any, schema: list[dict] | None = None) -> list[dict]:
+    """解析结果规范化为官方输出形：[{category, args: [实例, ...]}]。
+
+    官方口径（Xing4.0-29B-Intent data/README）：
+    - 输出恒为数组；单对象包装成单元素数组；
+    - args 是"参数实例"数组（同类多实例多对象），空为 []（不用
+      null/{} /省略）；实例只带实际抽到的字段（缺失字段不出现）；
+    - 给 schema 时做校验：类别不在 schema 内丢弃、实例只保留 schema
+      定义字段、字段值为 None 视为未抽到丢弃。
+    输入兼容本地旧形：args 为 dict 时包成单元素实例数组。
+    """
+    if parsed is None:
+        return []
+    items = parsed if isinstance(parsed, list) else [parsed]
+    fields_of: dict[str, list[str]] | None = None
+    if schema is not None:
+        fields_of = {
+            c["name"]: [a["name"] for a in c["args"]] for c in normalize_usp_schema(schema)
+        }
+    out: list[dict] = []
+    for it in items:
+        if not isinstance(it, dict):
+            continue
+        cat = it.get("category") or it.get("name")
+        if not cat or (fields_of is not None and cat not in fields_of):
+            continue
+        raw = it.get("args")
+        if isinstance(raw, dict):
+            raw_list = [raw] if raw else []
+        elif isinstance(raw, list):
+            raw_list = [x for x in raw if isinstance(x, dict)]
+        else:
+            raw_list = []
+        instances = []
+        for inst in raw_list:
+            if fields_of is not None:
+                inst = {
+                    f: inst[f] for f in fields_of[cat] if f in inst and inst[f] is not None
+                }
+            else:
+                inst = {k: v for k, v in inst.items() if v is not None}
+            if inst:
+                instances.append(inst)
+        out.append({"category": cat, "args": instances})
+    return out
+
+
 def render_usp_prompt(text: str, schema: list[dict]) -> str:
     """USP（Unified Schema-driven Semantic Parsing）提示渲染。
 
     Xing4.0-29B-Intent 式统一语义解析：开发者给 Schema（候选类别 +
-    类别说明 + 可抽取字段），模型输出 category + args 的 JSON；
-    意图识别/槽位填充/NER/关系/事件抽取共用同一套格式。
+    类别说明 + 可抽取字段及字段说明），模型输出 [{category, args}]
+    的 JSON 数组；意图识别/槽位填充/NER/关系/事件抽取共用同一套格式。
     训练（usp_intent 格式）与服务（serve.intent.IntentParser）共用本渲染，
-    保证训推提示完全一致。
+    保证训推提示完全一致。schema 接受官方键名（category /
+    category_description / args[{name, description}]）与本地旧键名，
+    进渲染前统一规范化（normalize_usp_schema）。
     """
     lines = [
         "你是意图理解模型。根据给定的模式（Schema）解析用户输入，输出 JSON。",
         "模式（类别: 说明（参数: 字段列表））:",
     ]
-    for cat in schema:
-        desc = cat.get("description", "")
-        fields = "、".join(cat.get("args", []))
-        lines.append(f"- {cat['name']}: {desc}（参数: {fields}）")
+    for cat in normalize_usp_schema(schema):
+        fields = "、".join(
+            a["name"] + (f"（{a['description']}）" if a["description"] else "")
+            for a in cat["args"]
+        )
+        lines.append(f"- {cat['name']}: {cat['description']}（参数: {fields}）")
     lines.append(f"输入: {text}")
-    lines.append("输出（只输出 JSON；单意图为对象，多意图为数组）:")
+    lines.append("输出（只输出 JSON 数组；每项 {category, args}，args 为参数实例数组）:")
     return "\n".join(lines)
 
 
 def usp_target_json(obj: dict) -> str:
-    """训练目标 JSON：{category, args} 或多意图数组。"""
+    """训练目标 JSON（官方输出形）：[{category, args: [实例, ...]}] 序列化。
+
+    输入兼容：{"category", "args": {...}} 单意图旧形、{"results": [...]}、
+    或官方 {"output": "[...]"} 已序列化字符串（原样透传前先规范化）。
+    """
     import json as _json
 
     if isinstance(obj.get("results"), list):
-        return _json.dumps(obj["results"], ensure_ascii=False)
+        return _json.dumps(normalize_usp_results(obj["results"]), ensure_ascii=False)
     return _json.dumps(
-        {"category": obj.get("category"), "args": obj.get("args", {})},
+        normalize_usp_results([{"category": obj.get("category"), "args": obj.get("args")}]),
         ensure_ascii=False,
     )
 
 
 @register_format("usp_intent")
 def usp_intent_to_samples(obj: Any, *, row_no: int | None = None) -> list[Sample]:
-    """USP 意图样本：{"text", "schema", "category", "args"} 或 {"results": [...]}。"""
-    if not isinstance(obj, dict) or "text" not in obj or "schema" not in obj:
-        raise _err(row_no, "usp_intent needs {'text', 'schema', 'category'/'results'}")
-    if "category" not in obj and "results" not in obj:
-        raise _err(row_no, "usp_intent needs 'category' or 'results'")
-    prompt = render_usp_prompt(str(obj["text"]), obj["schema"])
+    """USP 意图样本，三种输入形：
+
+    - 本地：{"text", "schema", "category", "args"} 或 {"results": [...]}；
+    - 官方数据集（Xing4.0-29B-Intent-oss）：{"dialogs": [{role, content}],
+      "schema": [官方条目], "output": "[{category, args}]" 序列化字符串}。
+      schema 必须内嵌（schema_path 外部文件不在转换器内解析）；文本取
+      dialogs 渲染（多轮按 Human/AI 拼接，单轮取 user 内容）。
+    """
+    import json as _json
+
+    if not isinstance(obj, dict) or "schema" not in obj:
+        raise _err(row_no, "usp_intent needs {'text'/'dialogs', 'schema', ...}")
+    schema = obj["schema"]
+    if not isinstance(schema, list) or not schema:
+        raise _err(row_no, "usp_intent needs a non-empty embedded 'schema' list")
+    if "dialogs" in obj and "output" in obj:
+        turns = []
+        for d in obj["dialogs"]:
+            role = {"user": "Human", "assistant": "AI"}.get(d.get("role"), d.get("role"))
+            turns.append((role, str(d.get("content", ""))))
+        if len(turns) == 1 and turns[0][0] == "Human":
+            text = turns[0][1]
+        else:
+            text = "\n".join(f"{r}: {c}" for r, c in turns)
+        try:
+            target = _json.loads(obj["output"]) if isinstance(obj["output"], str) else obj["output"]
+        except _json.JSONDecodeError as e:
+            raise _err(row_no, f"usp_intent 'output' 不是合法 JSON: {e}") from e
+        target_json = _json.dumps(
+            normalize_usp_results(target, schema), ensure_ascii=False
+        )
+        meta = {"format": "usp_intent"}
+        for k in ("task", "source"):
+            if obj.get(k):
+                meta[k] = obj[k]
+    elif "text" in obj and ("category" in obj or "results" in obj):
+        text = str(obj["text"])
+        target_json = usp_target_json(obj)
+        meta = {"format": "usp_intent"}
+    else:
+        raise _err(
+            row_no,
+            "usp_intent needs {'text', 'category'/'results'} or official {'dialogs', 'output'}",
+        )
+    prompt = render_usp_prompt(text, schema)
     return [
         Sample(
             messages=[
                 Message.text(Role.USER, prompt),
-                Message.text(Role.ASSISTANT, usp_target_json(obj)),
+                Message.text(Role.ASSISTANT, target_json),
             ],
-            meta={"format": "usp_intent"},
+            meta=meta,
         )
     ]

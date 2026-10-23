@@ -754,8 +754,9 @@ def t_usp_intent():
     )
     parsed = extract_json(messy)
     res = validate_results(parsed, schema)
+    # 官方输出形：恒数组、args 为实例数组、只带抽到的字段（不补 None）
     assert res == [
-        {"category": "查询航班", "args": {"出发地": "北京", "目的地": "上海", "日期": None}}
+        {"category": "查询航班", "args": [{"出发地": "北京", "目的地": "上海"}]}
     ], res
     assert validate_results({"category": "不存在", "args": {}}, schema) == []
 
@@ -765,7 +766,7 @@ def t_usp_intent():
             return '{"category": "订酒店", "args": {"城市": "杭州"}}'
 
     out = IntentParser(_Eng()).parse("订个杭州的酒店", schema)
-    assert out["results"][0]["category"] == "订酒店"
+    assert out["results"][0] == {"category": "订酒店", "args": [{"城市": "杭州"}]}
 
 
 def t_score_centering_drift():

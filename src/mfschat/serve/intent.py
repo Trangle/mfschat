@@ -29,27 +29,17 @@ def extract_json(text: str) -> Any:
 
 
 def validate_results(parsed: Any, schema: list[dict]) -> list[dict]:
-    """按 Schema 校验/规范化解析结果。
+    """按 Schema 校验/规范化解析结果（官方输出形，见 formats 层）。
 
-    - category 不在 Schema 内 -> 丢弃该条；
-    - args 只保留 Schema 定义字段，缺失字段补 None（下游稳定解析）；
-    - 单对象统一包装成数组。
+    委托 data.formats.normalize_usp_results：输出恒为数组
+    [{category, args: [实例, ...]}]；category 不在 Schema 内丢弃；
+    实例只保留 Schema 定义字段且只带实际抽到的字段（缺失不补 None，
+    与官方 Xing4.0-29B-Intent 输出口径一致）；无参数时 args 为 []。
+    schema 接受官方键名（category/category_description）与本地旧键名。
     """
-    if parsed is None:
-        return []
-    items = parsed if isinstance(parsed, list) else [parsed]
-    fields_of = {c["name"]: list(c.get("args", [])) for c in schema}
-    out: list[dict] = []
-    for it in items:
-        if not isinstance(it, dict):
-            continue
-        cat = it.get("category")
-        if cat not in fields_of:
-            continue
-        raw_args = it.get("args") or {}
-        args = {f: raw_args.get(f) for f in fields_of[cat]}
-        out.append({"category": cat, "args": args})
-    return out
+    from mfschat.data.formats.converters import normalize_usp_results
+
+    return normalize_usp_results(parsed, schema)
 
 
 class IntentParser:

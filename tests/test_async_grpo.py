@@ -6,7 +6,9 @@
 - RolloutProducer 同步驱动：partial 分段跨版本完成、打分入缓冲、
   中途 snapshot/restore 后轨迹前缀保持并完成；
 - IS 校正数值：各 mode 权重、staleness 校正对 loss 的影响方向；
-- stage 端到端：tiny 模型 + mock/hf 后端各跑一轮冒烟。
+- stage 端到端：tiny 模型 + mock/hf 后端各跑一轮冒烟；
+- vLLM/SGLang 后端：fake 引擎边界（请求构造、行为 logp 提取、
+  finish_reason 各取值映射、权重同步调用序列），未真机验证。
 无 torch 时 e2e 与 loss 数值用例 skip。
 """
 
@@ -243,11 +245,351 @@ def test_producer_snapshot_restore_midflight():
     assert got == want
 
 
-def test_vllm_backend_is_explicit_todo():
+# ------------------------------------------------- 引擎后端（fake 边界）
+
+
+class _FakeLogprob:
+    """vLLM Logprob 的最小替身：后端只读 .logprob 字段。"""
+
+    def __init__(self, logprob: float) -> None:
+        self.logprob = logprob
+
+
+class _FakeTokensPrompt:
+    def __init__(self, prompt_token_ids=None, **kwargs) -> None:
+        self.prompt_token_ids = list(prompt_token_ids or [])
+
+
+class _FakeSamplingParams:
+    def __init__(self, **kwargs) -> None:
+        self.kwargs = dict(kwargs)
+        for k, v in kwargs.items():
+            setattr(self, k, v)
+
+
+class _FakeCompletionOutput:
+    def __init__(self, token_ids, logprobs, finish_reason) -> None:
+        self.token_ids = token_ids
+        self.logprobs = logprobs
+        self.finish_reason = finish_reason
+
+
+class _FakeVllmModel:
+    """vLLM worker 内模型句柄替身：记录 load_weights 调用。"""
+
+    def __init__(self) -> None:
+        self.load_calls: list[list] = []
+
+    def load_weights(self, weights) -> None:
+        self.load_calls.append(list(weights))
+
+
+class _FakeLLM:
+    """vLLM LLM 替身：脚本化 generate 输出 + TRL 路径的句柄链。"""
+
+    def __init__(self, outputs) -> None:
+        import types
+
+        self._outputs = list(outputs)
+        self.generate_calls: list = []
+        self.model = _FakeVllmModel()
+        self.llm_engine = types.SimpleNamespace(
+            model_executor=types.SimpleNamespace(
+                driver_worker=types.SimpleNamespace(
+                    model_runner=types.SimpleNamespace(model=self.model)
+                )
+            )
+        )
+
+    def generate(self, prompts, params):
+        import types
+
+        self.generate_calls.append((prompts, params))
+        return [types.SimpleNamespace(outputs=[self._outputs.pop(0)])]
+
+
+def _vllm_output(token_ids, logps, finish_reason, *, decoy=True):
+    """构造 CompletionOutput 替身：logprobs 为 {token_id: Logprob}。
+
+    decoy 时在第一位置塞一个非采样 token 的条目，验证后端是按
+    token id 取行为 logp 而非按位置/最大值蒙。
+    """
+    lp_dicts = []
+    for i, (tid, lp) in enumerate(zip(token_ids, logps, strict=True)):
+        d = {tid: _FakeLogprob(lp)}
+        if decoy and i == 0:
+            d[999] = _FakeLogprob(lp - 5.0)
+        lp_dicts.append(d)
+    return _FakeCompletionOutput(list(token_ids), lp_dicts, finish_reason)
+
+
+@pytest.fixture()
+def fake_vllm_modules(monkeypatch):
+    """把 vllm / vllm.inputs 换成替身模块（本机未装 vllm 时必需）。"""
+    import sys
+    import types
+
+    mod = types.ModuleType("vllm")
+    mod.SamplingParams = _FakeSamplingParams
+    mod.LLM = _FakeLLM
+    inputs = types.ModuleType("vllm.inputs")
+    inputs.TokensPrompt = _FakeTokensPrompt
+    monkeypatch.setitem(sys.modules, "vllm", mod)
+    monkeypatch.setitem(sys.modules, "vllm.inputs", inputs)
+    return mod
+
+
+class _FakeSglangEngine:
+    """SGLang Engine 替身：脚本化 generate + 记录权重同步调用。"""
+
+    def __init__(self, outputs=()) -> None:
+        self._outputs = list(outputs)
+        self.generate_calls: list[dict] = []
+        self.weight_calls: list = []
+
+    def generate(self, **kwargs):
+        self.generate_calls.append(kwargs)
+        return self._outputs.pop(0)
+
+    def begin_weight_update(self, selector="all"):
+        self.weight_calls.append(("begin", selector))
+
+    def update_weights_from_tensor(
+        self, named_tensors=None, load_format=None, flush_cache=True
+    ):
+        self.weight_calls.append(
+            ("update", [n for n, _ in named_tensors], load_format, flush_cache)
+        )
+
+    def end_weight_update(self):
+        self.weight_calls.append(("end",))
+
+
+class _FakeSglangEngineLegacy:
+    """旧版 SGLang Engine 替身：无 weight-update session 方法。"""
+
+    def __init__(self, outputs=()) -> None:
+        self._outputs = list(outputs)
+        self.generate_calls: list[dict] = []
+        self.weight_calls: list = []
+
+    def generate(self, **kwargs):
+        self.generate_calls.append(kwargs)
+        return self._outputs.pop(0)
+
+    def update_weights_from_tensor(
+        self, named_tensors=None, load_format=None, flush_cache=True
+    ):
+        self.weight_calls.append(
+            ("update", [n for n, _ in named_tensors], load_format, flush_cache)
+        )
+
+
+def _sglang_output(token_ids, logps, finish):
+    """构造 SGLang generate 返回 dict 替身（meta_info 现行结构）。"""
+    return {
+        "text": "fake",
+        "output_ids": list(token_ids),
+        "meta_info": {
+            "finish_reason": finish,
+            "output_token_logprobs": [
+                (lp, tid, None) for tid, lp in zip(token_ids, logps, strict=True)
+            ],
+        },
+    }
+
+
+def test_vllm_backend_missing_dep_error():
+    import importlib.util
+
+    if importlib.util.find_spec("vllm") is not None:
+        pytest.skip("本机装有 vllm，缺失依赖路径不适用")
     from mfschat.train.async_rollout import VllmBackend
 
-    with pytest.raises(RuntimeError, match="TODO"):
+    with pytest.raises(ImportError, match=r"mfschat\[vllm\]"):
         VllmBackend("any-model")
+
+
+def test_sglang_backend_missing_dep_error():
+    import importlib.util
+
+    if importlib.util.find_spec("sglang") is not None:
+        pytest.skip("本机装有 sglang，缺失依赖路径不适用")
+    from mfschat.train.async_rollout import SglangBackend
+
+    with pytest.raises(ImportError, match=r"mfschat\[sglang\]"):
+        SglangBackend("any-model")
+
+
+def test_make_backend_engine_backends_injection():
+    from mfschat.train.async_rollout import SglangBackend, VllmBackend, make_backend
+
+    assert isinstance(make_backend("vllm", llm=_FakeLLM([])), VllmBackend)
+    assert isinstance(make_backend("sglang", engine=_FakeSglangEngine()), SglangBackend)
+    with pytest.raises(ValueError, match="unknown rollout backend"):
+        make_backend("nope")
+
+
+def test_vllm_backend_request_and_logp_extraction(fake_vllm_modules):
+    from mfschat.train.async_rollout import VllmBackend
+
+    llm = _FakeLLM([_vllm_output([11, 12], [-0.5, -1.25], "stop")])
+    be = VllmBackend(llm=llm)
+    out = be.generate_segment([1, 2], [3], max_new_tokens=5, temperature=0.7, top_p=0.9)
+    assert out.token_ids == [11, 12] and out.finished
+    # 按 token id 取行为 logp（第一位置有 decoy 条目，不影响结果）
+    assert out.token_logps == [-0.5, -1.25]
+    prompts, params = llm.generate_calls[0]
+    assert prompts[0].prompt_token_ids == [1, 2, 3]  # prompt + prefix 续写
+    assert params.kwargs["max_tokens"] == 5
+    assert params.kwargs["temperature"] == 0.7 and params.kwargs["top_p"] == 0.9
+    assert params.kwargs["logprobs"] == 0  # 只取采样 token 的行为 logp
+
+
+@pytest.mark.parametrize(
+    "reason,finished", [("stop", True), ("length", False), ("abort", False)]
+)
+def test_vllm_backend_finish_reason_mapping(fake_vllm_modules, reason, finished):
+    from mfschat.train.async_rollout import VllmBackend
+
+    llm = _FakeLLM([_vllm_output([11], [-0.5], reason, decoy=False)])
+    out = VllmBackend(llm=llm).generate_segment([1], [], max_new_tokens=1)
+    assert out.finished is finished
+
+
+def test_vllm_backend_missing_sampled_logp_raises(fake_vllm_modules):
+    from mfschat.train.async_rollout import VllmBackend
+
+    bad = _FakeCompletionOutput([11], [{999: _FakeLogprob(-0.5)}], "stop")
+    llm = _FakeLLM([bad])
+    with pytest.raises(RuntimeError, match="缺少采样 token"):
+        VllmBackend(llm=llm).generate_segment([1], [], max_new_tokens=1)
+
+
+def test_vllm_backend_sync_from_loads_all_params():
+    torch = pytest.importorskip("torch")
+    from mfschat.train.async_rollout import VllmBackend
+
+    src = torch.nn.Sequential(torch.nn.Linear(3, 4), torch.nn.Linear(4, 2))
+    llm = _FakeLLM([])
+    be = VllmBackend(llm=llm)
+    be.sync_from(src)
+    names = [name for call in llm.model.load_calls for name, _ in call]
+    assert names == list(src.state_dict().keys())  # 逐参数、全覆盖（TRL 口径）
+    loaded = {name: p for call in llm.model.load_calls for name, p in call}
+    for name, p in src.state_dict().items():
+        assert torch.equal(loaded[name], p)
+    assert be.policy_version == 0  # sync_from 不递增版本（stage 的职责）
+
+
+def test_vllm_backend_sync_from_unresolvable_handle():
+    from mfschat.train.async_rollout import VllmBackend
+
+    be = VllmBackend(llm=object())  # 无句柄链（如 V1 多进程引擎）
+    with pytest.raises(RuntimeError, match="Weight Transfer"):
+        be.sync_from(object())
+
+
+def test_sglang_backend_request_and_extraction():
+    from mfschat.train.async_rollout import SglangBackend
+
+    eng = _FakeSglangEngine(
+        [_sglang_output([21, 22], [-0.3, -0.9], {"type": "stop", "matched": 2})]
+    )
+    be = SglangBackend(engine=eng)
+    out = be.generate_segment([5, 6], [7], max_new_tokens=4, temperature=0.8, top_p=0.95)
+    assert out.token_ids == [21, 22] and out.finished
+    assert out.token_logps == [-0.3, -0.9]  # 三元组 [0] 为行为 logp
+    call = eng.generate_calls[0]
+    assert call["input_ids"] == [5, 6, 7]  # prompt + prefix 续写
+    assert call["sampling_params"] == {
+        "max_new_tokens": 4,
+        "temperature": 0.8,
+        "top_p": 0.95,
+    }
+    assert call["return_logprob"] is True and call["logprob_start_len"] == -1
+
+
+@pytest.mark.parametrize(
+    "finish,finished",
+    [
+        ({"type": "stop", "matched": 2}, True),
+        ({"type": "length", "length": 4}, False),
+        ({"type": "abort", "message": "sync"}, False),
+        ("stop", True),  # 旧版/OpenAI 兼容层的裸字符串
+        ("length", False),
+    ],
+)
+def test_sglang_backend_finish_reason_forms(finish, finished):
+    from mfschat.train.async_rollout import SglangBackend
+
+    eng = _FakeSglangEngine([_sglang_output([21], [-0.3], finish)])
+    out = SglangBackend(engine=eng).generate_segment([5], [], max_new_tokens=1)
+    assert out.finished is finished
+
+
+def test_sglang_backend_sync_from_session_order():
+    torch = pytest.importorskip("torch")
+    from mfschat.train.async_rollout import SglangBackend
+
+    src = torch.nn.Sequential(torch.nn.Linear(3, 4), torch.nn.Linear(4, 2))
+    eng = _FakeSglangEngine()
+    be = SglangBackend(engine=eng)
+    be.sync_from(src)
+    kinds = [c[0] for c in eng.weight_calls]
+    assert kinds == ["begin", "update", "end"]  # session 内更新（官方 refit 流程）
+    _, names, load_format, flush_cache = eng.weight_calls[1]
+    assert names == list(src.state_dict().keys())
+    assert load_format is None and flush_cache is True
+    assert be.policy_version == 0  # sync_from 不递增版本（stage 的职责）
+
+
+def test_sglang_backend_sync_from_legacy_engine_without_session():
+    torch = pytest.importorskip("torch")
+    from mfschat.train.async_rollout import SglangBackend
+
+    eng = _FakeSglangEngineLegacy()
+    SglangBackend(engine=eng).sync_from(torch.nn.Linear(3, 2))
+    assert [c[0] for c in eng.weight_calls] == ["update"]
+
+
+def test_engine_backend_producer_partial_rollout(fake_vllm_modules):
+    """新后端与 MockBackend 同契约：经 RolloutProducer 分段完成轨迹。"""
+    from mfschat.data.samples.rollout_buffer import RolloutBuffer, TrajectoryStore
+    from mfschat.train.async_rollout import RolloutProducer, VllmBackend
+
+    outs = [
+        _vllm_output([11, 12], [-0.5, -0.6], "length", decoy=False)
+        for _ in range(4)  # 2 prompts x G=2 条轨迹的第一段（未完）
+    ] + [
+        _vllm_output([13], [-0.7], "stop", decoy=False)
+        for _ in range(4)  # 每条轨迹的第二段（完结）
+    ]
+    backend = VllmBackend(llm=_FakeLLM(outs))
+    buffer, store = RolloutBuffer(), TrajectoryStore()
+    prompts = [
+        {"prompt_id": "p0", "group_id": "g0", "text": "prompt zero", "prompt_ids": [1, 2]},
+        {"prompt_id": "p1", "group_id": "g1", "text": "prompt one", "prompt_ids": [4, 5]},
+    ]
+    prod = RolloutProducer(
+        backend,
+        buffer,
+        store,
+        prompts,
+        group_size=2,
+        segment_tokens=2,
+        max_total_tokens=64,
+        scorer=lambda p, c: 1.0,
+        max_epochs=1,
+    )
+    while prod.run_once():
+        pass
+    assert prod.done and len(store) == 0
+    got = buffer.take_groups(2, 2)
+    assert len(got) == 4
+    for s in got:
+        assert s.finished and len(s.segments) == 2  # partial 分段后完成
+        assert s.token_ids == [11, 12, 13] and len(s.token_logps) == 3
 
 
 # ------------------------------------------------------------ IS 校正数值

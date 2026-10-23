@@ -3,7 +3,7 @@
 # 说明：producer 后台持续采样（轨迹分段生成、跨 step/跨版本复用），
 # trainer 按组消费并做 staleness 重要性采样校正。生成后端可插拔：
 # hf（本地模型副本，CPU/单机可冒烟）/ mock（确定性伪生成，管线联调）/
-# vllm（TODO：需 GPU 真机，当前未验证，启用会直接报错并给出要点）。
+# vllm / sglang（GPU 引擎后端：已按官方 RL 设计实现，未真机验证）。
 stage: async_grpo
 
 model:
@@ -16,7 +16,7 @@ data:
   max_length: 2048
 
 async:
-  backend: hf               # hf | mock | vllm(TODO-GPU)
+  backend: hf               # hf | mock | vllm | sglang（后两者需 GPU，未真机验证）
   segment_tokens: 64        # partial rollout 段长：一条轨迹分多段生成
   max_total_tokens: 512     # 单轨迹总长上限（截断计 truncated）
   prompts_per_step: 4       # trainer 每步消费的组数（组 = 同 prompt 的 G 条）

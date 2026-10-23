@@ -12,8 +12,12 @@ partial rollout 的分段/暂停/恢复由 RolloutProducer 驱动，后端只需
 - HFBackend：本地 HF 模型副本（generate + output_scores 取行为
   logp）。CPU/小模型冒烟与单机调试用；权重同步由 stage 调
   sync_from(policy) 完成，同步后 set_policy_version 递增版本戳。
-- VllmBackend：TODO(GPU)——本机无 GPU/vLLM，未真机验证。构造即
-  报错并给出实现要点（见类注释），不静默降级、不假装可用。
+- VllmBackend / SglangBackend：按 TRL / verl / slime 与两引擎
+  官方 RL 文档的既有设计实现完整续写路径（token 前缀续写、逐
+  token 行为 logp、finish_reason 映射、权重同步钩子，见各自类
+  注释的设计来源）。本机无 GPU、未安装两引擎，**未真机验证**；
+  引擎边界以 fake 对象单测覆盖，模块 import 不依赖 vllm/sglang
+  （懒加载，缺失时构造抛带安装提示的 ImportError）。
 
 RolloutProducer：后台线程（或同步 run_once 驱动）。以组为调度
 单位：每条 prompt 开 group_size 条轨迹，轨迹按 segment_tokens
@@ -72,6 +76,52 @@ class _BaseBackend:
 
     def set_policy_version(self, v: int) -> None:
         self.policy_version = int(v)
+
+
+_FINISH_REASON_TABLE = {"stop": True, "length": False, "abort": False, "tool_calls": True}
+
+
+def _segment_finished(finish_reason: Any, *, engine: str) -> bool:
+    """引擎 finish_reason -> 本协议的 finished（本段是否终结轨迹）。
+
+    两引擎共用语义（vLLM CompletionOutput.finish_reason 与 SGLang
+    meta_info.finish_reason 的 type 取值同名）：
+    - "stop"：EOS/停止串命中，轨迹完结 -> True；
+    - "length"：段长（max_tokens / max_new_tokens）耗尽 -> False，
+      partial rollout 下一段凭前缀续写；
+    - "abort"：请求被中止（如权重同步时 abort 在途请求）-> False：
+      引擎返回已生成的部分 token，轨迹保留、下一段续写——verl /
+      slime 异步 RL 的 abort-and-resume 语义；
+    - "tool_calls"：SGLang 在工具调用处停（verl 的
+      FinishReasonTypeEnum 将其列为终结型）-> True；本协议无工具
+      场景，仅为完备而映射。
+    None（引擎未给）按未完结处理；未知取值抛 ValueError——把引擎
+    语义变化显性化，不静默吞掉。
+    """
+    if finish_reason is None:
+        return False
+    try:
+        return _FINISH_REASON_TABLE[finish_reason]
+    except KeyError:
+        raise ValueError(
+            f"{engine} 返回未知 finish_reason {finish_reason!r}，无法映射段完成状态"
+        ) from None
+
+
+def _sglang_finish_type(raw: Any) -> str | None:
+    """SGLang finish_reason 归一化：dict 形取 ["type"]，裸字符串原样。
+
+    现行版本 meta_info["finish_reason"] 为 dict（{"type": "stop",
+    "matched": ...} / {"type": "length", "length": n} /
+    {"type": "abort", "message": ...}）；旧版与 OpenAI 兼容层为
+    裸字符串。两者都归一到 type 字符串再走 _segment_finished。
+    """
+    if raw is None:
+        return None
+    if isinstance(raw, dict):
+        t = raw.get("type")
+        return None if t is None else str(t)
+    return str(raw)
 
 
 class MockBackend(_BaseBackend):
@@ -205,40 +255,315 @@ class HFBackend(_BaseBackend):
 
 
 class VllmBackend(_BaseBackend):
-    """TODO(GPU)：vLLM 后端骨架——未真机验证，构造即明确报错。
+    """vLLM 离线引擎后端（按成熟项目的既有设计实现，**未真机验证**）。
 
-    接真机时的实现要点（按 vLLM 官方 API）：
-    - 离线：LLM(model=..., enable_prefix_caching=True)；或服务模式
-      走 OpenAI 兼容端点（rollout 与 trainer 异进程/异机时）；
-    - 续写：TokensPrompt(prompt_token_ids=prompt_ids+prefix_ids)，
-      SamplingParams(max_tokens=段长, temperature, top_p,
-      logprobs=0)，从 outputs[0].logprobs 逐 token 取行为 logp；
-    - finished：finish_reason == "stop"；"length" 表示段长耗尽，
-      轨迹未完成、继续分段（与本协议 finished=False 对应）；
-    - 权重同步：按部署形态走 vLLM 权重更新/重新加载 checkpoint，
-      同步点由 stage 的 sync_interval 控制，完成后 set_policy_version。
-    在 GPU 机器上按以上要点补全并通过与 HFBackend 相同的协议
-    测试后，再把构造报错改为真实实现。
+    设计来源（查官方文档/源码后实现，非凭空发明）：
+    - 续写：LLM.generate([TokensPrompt(prompt_token_ids=prompt+prefix)],
+      SamplingParams(n=1, max_tokens=段长, temperature, top_p,
+      logprobs=0, detokenize=False))。TokensPrompt 是 vLLM 官方的
+      token-id 输入形态（vllm.inputs）；SamplingParams.logprobs=0
+      时每位置返回的 {token_id: Logprob} 恒含采样 token（vLLM
+      文档：遵循 OpenAI 语义，采样 token 的 logp 必然返回），
+      据此按 token id 逐个取行为 logp。
+    - finish 映射：CompletionOutput.finish_reason 取值
+      stop/length/abort，映射见 _segment_finished。
+    - 权重同步 sync_from：TRL colocate 模式的既有做法（trl 的
+      _move_model_to_vllm）——经
+      llm.llm_engine.model_executor.driver_worker.model_runner.model
+      拿 worker 内模型句柄，逐参数 load_weights([(name, param)])。
+
+    版本差异：上述句柄路径是 vLLM V0 引擎的进程内形态；V1 多进程
+    引擎不暴露该句柄，sync_from 会明确报错并指引改用 vLLM 官方
+    Weight Transfer 系统（构造 LLM 时传
+    weight_transfer_config=WeightTransferConfig(backend="ipc" |
+    "nccl")，trainer 侧 WeightTransferTrainerFactory +
+    send_weights() 同步，见 vLLM 文档 training/weight_transfer），
+    不静默跳过同步。服务器形态另有 /pause、/update_weights 等
+    HTTP 端点，本后端不走服务模式。
+
+    同步点语义与 HFBackend 对齐：sync_from 只拷权重、不递增
+    版本，版本由 stage 在同步后统一 set_policy_version；
+    generate_segment 是阻塞调用，同步发生在段与段之间。
+
+    懒加载：import 本模块不依赖 vllm；构造时未注入 llm 且 vllm
+    未安装 -> ImportError 带安装提示。llm= 可注入现成 LLM 对象
+    （外部托管引擎，或单测的 fake 对象）。引擎 kwargs 透传给
+    LLM(model=..., **engine_kwargs)，如 enable_prefix_caching、
+    tensor_parallel_size、gpu_memory_utilization 等按需配置。
     """
 
-    def __init__(self, model_path: str, **kwargs: Any) -> None:
+    def __init__(
+        self, model_path: str | None = None, *, llm: Any = None, **engine_kwargs: Any
+    ) -> None:
         super().__init__()
+        self.model_path = model_path
+        if llm is not None:
+            self.llm = llm
+            return
+        try:
+            from vllm import LLM
+        except ImportError as e:
+            raise ImportError(
+                "VllmBackend 需要 vllm（GPU 环境）：pip install 'mfschat[vllm]'，"
+                f"原始错误：{e}"
+            ) from e
+        if model_path is None:
+            raise ValueError("VllmBackend 未注入 llm 对象时必须提供 model_path")
+        self.llm = LLM(model=model_path, **engine_kwargs)
+
+    # -- 生成 ---------------------------------------------------------------
+    def generate_segment(
+        self,
+        prompt_ids: list[int],
+        prefix_ids: list[int],
+        *,
+        max_new_tokens: int,
+        temperature: float = 1.0,
+        top_p: float = 1.0,
+        stream_id: str = "",
+    ) -> SegmentOutput:
+        try:
+            from vllm import SamplingParams
+            from vllm.inputs import TokensPrompt
+        except ImportError as e:
+            raise ImportError(
+                "VllmBackend 需要 vllm（GPU 环境）：pip install 'mfschat[vllm]'，"
+                f"原始错误：{e}"
+            ) from e
+        params = SamplingParams(
+            n=1,
+            max_tokens=max_new_tokens,
+            temperature=temperature,
+            top_p=top_p,
+            logprobs=0,
+            detokenize=False,
+        )
+        prompt = TokensPrompt(prompt_token_ids=list(prompt_ids) + list(prefix_ids))
+        out = self.llm.generate([prompt], params)[0].outputs[0]
+        token_ids = [int(t) for t in out.token_ids]
+        if out.logprobs is None:
+            raise RuntimeError(
+                "vLLM 未返回 logprobs：没有行为 logp 就无法做 staleness 的 "
+                "IS 校正，拒绝用伪造 logp 继续"
+            )
+        if len(out.logprobs) != len(token_ids):
+            raise RuntimeError(
+                f"vLLM logprobs 长度 {len(out.logprobs)} 与 token 数 "
+                f"{len(token_ids)} 不一致，行为 logp 无法对齐"
+            )
+        logps = [
+            self._sampled_logp(lp, tid)
+            for lp, tid in zip(out.logprobs, token_ids, strict=True)
+        ]
+        return SegmentOutput(
+            token_ids, logps, _segment_finished(out.finish_reason, engine="vllm")
+        )
+
+    @staticmethod
+    def _sampled_logp(lp_by_token: Any, token_id: int) -> float:
+        """从一位置的 {token_id: Logprob} 中按采样 token id 取行为 logp。"""
+        entry = lp_by_token.get(token_id)
+        if entry is None:
+            raise RuntimeError(
+                f"vLLM logprobs 缺少采样 token {token_id} 的 logp"
+                "（文档保证恒有返回，缺失说明引擎版本语义变化），"
+                "拒绝用 top-1 的 logp 冒充行为 logp"
+            )
+        return float(entry.logprob)
+
+    # -- 权重同步 -------------------------------------------------------------
+    def sync_from(self, model: Any) -> None:
+        """把 trainer 侧 policy 权重同步进引擎（TRL colocate 做法）。
+
+        逐参数 load_weights（与 TRL 一致：DTensor 源先
+        full_tensor() 物化、CPU 张量在有 GPU 时先上 GPU）。不递增
+        版本——与 HFBackend 同语义，版本由 stage 同步后统一递增。
+        """
+        llm_model = self._resolve_engine_model()
+        try:
+            import torch
+        except ImportError:
+            torch = None
+        for name, param in model.state_dict().items():
+            p = param
+            if torch is not None and isinstance(p, torch.Tensor):
+                p = p.detach()
+                if hasattr(p, "full_tensor"):  # DTensor（FSDP2 等分片源）
+                    p = p.full_tensor()
+                if p.is_cpu and torch.cuda.is_available():
+                    p = p.to(torch.device("cuda"))
+            llm_model.load_weights([(name, p)])
+
+    def _resolve_engine_model(self) -> Any:
+        """按 TRL colocate 路径解析 vLLM worker 内的模型句柄。"""
+        path = ("llm_engine", "model_executor", "driver_worker", "model_runner", "model")
+        cur: Any = self.llm
+        for attr in path:
+            if not hasattr(cur, attr):
+                break
+            cur = getattr(cur, attr)
+        else:
+            if hasattr(cur, "load_weights"):
+                return cur
         raise RuntimeError(
-            "VllmBackend 尚未真机验证（TODO(GPU)，当前环境无 GPU/vLLM）："
-            "请先用 backend='hf' 或 'mock' 跑通管线，或在 GPU 机器上"
-            "按 VllmBackend 类注释的要点补全实现后再启用"
+            "无法从 vLLM 引擎解析进程内模型句柄"
+            "（llm_engine.model_executor.driver_worker.model_runner.model "
+            "不存在或无 load_weights），常见于 vLLM V1 多进程引擎：请改用 "
+            "vLLM 官方 Weight Transfer 系统（构造 LLM 时传 "
+            "weight_transfer_config，trainer 侧 send_weights() 同步），"
+            "本后端不会静默跳过权重同步"
+        )
+
+
+class SglangBackend(_BaseBackend):
+    """SGLang 离线 Engine 后端（按官方 RL 文档与 slime/verl 的既有设计实现，**未真机验证**）。
+
+    与 serve 侧的 sglang 部署门面（serve/engines.py 的
+    SGLangEngine）是两回事：那是推理服务，这里是 async_grpo 的
+    rollout 生成后端；但构造/导入方式与之保持一致（from sglang
+    import Engine，Engine(model_path=..., **engine_kwargs)，如
+    tp_size 等按需透传）。
+
+    设计来源（查官方文档/源码后实现，非凭空发明）：
+    - 续写：engine.generate(input_ids=prompt+prefix,
+      sampling_params={"max_new_tokens": 段长, "temperature": ...,
+      "top_p": ...}, return_logprob=True, logprob_start_len=-1,
+      top_logprobs_num=0)。input_ids 是 SGLang GenerateReqInput
+      的官方 token 输入形态；logprob_start_len=-1 表示只回输出
+      token 的 logprob；top_logprobs_num=0 时
+      meta_info["output_token_logprobs"] 每项为三元组
+      (采样 token 的 logprob, token_id, token 文本|None)——verl
+      的 sglang rollout 同款取法（逐项取 [0] 作行为 logp、[1]
+      与 output_ids 对齐校验）。
+    - finish 映射：meta_info["finish_reason"] 的形态见
+      _sglang_finish_type（现行 dict 形 / 旧版裸字符串），归一
+      后走 _segment_finished。
+    - 权重同步 sync_from：官方 RL 文档（SGLang for RL Systems）
+      的 refit 流程——update_weights_from_tensor 必须在
+      weight-update session 内执行：begin_weight_update() ->
+      update_weights_from_tensor(named_tensors=[(name, tensor)],
+      load_format=None, flush_cache=True) -> end_weight_update()
+      （end 时统一跑各量化层的 process_weights_after_loading）。
+      旧版 Engine 无 session 方法时退化为直接调
+      update_weights_from_tensor（getattr 探测）。注意官方约束：
+      from-tensor 要求训练与 rollout 同进程可达张量且模型在
+      GPU 上，CPU 张量会破坏更新路径——sync_from 不做设备搬运，
+      调用方保证 policy 在 GPU。
+
+    同步点语义、懒加载与验证边界同 VllmBackend（段间同步、
+    engine= 可注入现成 Engine 对象、未安装时 ImportError 带
+    安装提示、本机未真机验证、fake Engine 单测覆盖边界）。
+    """
+
+    def __init__(
+        self, model_path: str | None = None, *, engine: Any = None, **engine_kwargs: Any
+    ) -> None:
+        super().__init__()
+        self.model_path = model_path
+        if engine is not None:
+            self.engine = engine
+            return
+        try:
+            from sglang import Engine
+        except ImportError as e:
+            raise ImportError(
+                "SglangBackend 需要 sglang（GPU 环境）：pip install "
+                f"'mfschat[sglang]'，原始错误：{e}"
+            ) from e
+        if model_path is None:
+            raise ValueError("SglangBackend 未注入 engine 对象时必须提供 model_path")
+        self.engine = Engine(model_path=model_path, **engine_kwargs)
+
+    # -- 生成 ---------------------------------------------------------------
+    def generate_segment(
+        self,
+        prompt_ids: list[int],
+        prefix_ids: list[int],
+        *,
+        max_new_tokens: int,
+        temperature: float = 1.0,
+        top_p: float = 1.0,
+        stream_id: str = "",
+    ) -> SegmentOutput:
+        out = self.engine.generate(
+            input_ids=list(prompt_ids) + list(prefix_ids),
+            sampling_params={
+                "max_new_tokens": max_new_tokens,
+                "temperature": temperature,
+                "top_p": top_p,
+            },
+            return_logprob=True,
+            logprob_start_len=-1,
+            top_logprobs_num=0,
+        )
+        raw_ids = out.get("output_ids", out.get("token_ids"))
+        if raw_ids is None:
+            raise RuntimeError(
+                f"SGLang 输出缺少 output_ids/token_ids 字段：keys={sorted(out)}"
+            )
+        token_ids = [int(t) for t in raw_ids]
+        meta = out.get("meta_info") or {}
+        triples = meta.get("output_token_logprobs")
+        if triples is None:
+            raise RuntimeError(
+                "SGLang 未返回 output_token_logprobs（return_logprob=True "
+                "应恒有返回）：没有行为 logp 就无法做 staleness 的 IS "
+                "校正，拒绝用伪造 logp 继续"
+            )
+        if len(triples) != len(token_ids):
+            raise RuntimeError(
+                f"SGLang output_token_logprobs 长度 {len(triples)} 与 token "
+                f"数 {len(token_ids)} 不一致，行为 logp 无法对齐"
+            )
+        logps: list[float] = []
+        for entry, tid in zip(triples, token_ids, strict=True):
+            if int(entry[1]) != tid:
+                raise RuntimeError(
+                    "SGLang output_token_logprobs 的 token id 与 output_ids "
+                    "不对齐，行为 logp 无法对齐"
+                )
+            logps.append(float(entry[0]))
+        finished = _segment_finished(
+            _sglang_finish_type(meta.get("finish_reason")), engine="sglang"
+        )
+        return SegmentOutput(token_ids, logps, finished)
+
+    # -- 权重同步 -------------------------------------------------------------
+    def sync_from(self, model: Any) -> None:
+        """把 trainer 侧 policy 权重同步进引擎（官方 refit session 流程）。
+
+        不递增版本——与 HFBackend 同语义，版本由 stage 在同步后
+        统一递增。
+        """
+        named = list(model.state_dict().items())
+        begin = getattr(self.engine, "begin_weight_update", None)
+        end = getattr(self.engine, "end_weight_update", None)
+        if callable(begin) and callable(end):
+            begin()
+            try:
+                self._update_weights(named)
+            finally:
+                end()
+        else:
+            self._update_weights(named)
+
+    def _update_weights(self, named: list) -> None:
+        self.engine.update_weights_from_tensor(
+            named_tensors=named, load_format=None, flush_cache=True
         )
 
 
 def make_backend(name: str, **kwargs: Any) -> GenerationBackend:
-    """按名构造后端：mock / hf / vllm。"""
+    """按名构造后端：mock / hf / vllm / sglang。"""
     if name == "mock":
         return MockBackend(**kwargs)
     if name == "hf":
         return HFBackend(**kwargs)
     if name == "vllm":
         return VllmBackend(**kwargs)
-    raise ValueError(f"unknown rollout backend {name!r}, choose from mock/hf/vllm")
+    if name == "sglang":
+        return SglangBackend(**kwargs)
+    raise ValueError(f"unknown rollout backend {name!r}, choose from mock/hf/vllm/sglang")
 
 
 # scorer 签名：(prompt_text, completion_text) -> float（stage 用
@@ -444,6 +769,7 @@ __all__ = [
     "MockBackend",
     "RolloutProducer",
     "SegmentOutput",
+    "SglangBackend",
     "VllmBackend",
     "make_backend",
 ]

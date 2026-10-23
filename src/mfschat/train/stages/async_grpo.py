@@ -6,7 +6,7 @@
 - **解耦**：RolloutProducer（train/async_rollout.py）在后台持续
   采样：轨迹按段生成、完成打分入 RolloutBuffer；trainer 按组
   消费完整组（同 prompt 的 G 条），两侧只通过缓冲与权重同步点
-  耦合。生成后端可插拔（mock / hf / vllm(TODO-GPU)）。
+  耦合。生成后端可插拔（mock / hf / vllm / sglang）。
 - **partial rollout**：一条轨迹分多段生成，段间未完成的轨迹存
   samples 层 TrajectoryStore，跨 trainer step 复用、不丢弃；
   每段带 policy 版本戳，一条轨迹可跨多个权重版本——这是异步的
@@ -27,11 +27,13 @@
 
 **验证边界**：本机无 GPU。CPU 已验证：mock/hf 后端下异步产消、
 partial 分段与跨版本恢复、staleness 过滤与 IS 校正数值（单测）。
-vLLM 后端未真机验证（async_rollout.VllmBackend 构造即报错，
-类注释有接真机要点）；真机吞吐/权重同步策略不在本 stage 结论内。
+vLLM/SGLang 后端已按成熟项目设计实现（设计来源见
+async_rollout 中 VllmBackend/SglangBackend 类注释），引擎边界
+以 fake 对象单测覆盖，但未真机验证；真机吞吐/权重同步策略
+不在本 stage 结论内。
 
 cfg.extra 参数（-> 默认值）：
-    async.backend: mock | hf | vllm -> hf（vllm 需 GPU，未验证）
+    async.backend: mock | hf | vllm | sglang -> hf（vllm/sglang 需 GPU，未真机验证）
     async.segment_tokens: int -> 64（partial rollout 段长）
     async.max_total_tokens: int -> rl.max_completion_length 或 512
     async.prompts_per_step: int -> train.batch_size 或 4（每步消费的组数）
@@ -247,6 +249,7 @@ def run(cfg: StageConfig) -> None:
         HFBackend,
         MockBackend,
         RolloutProducer,
+        SglangBackend,
         VllmBackend,
     )
 
@@ -319,9 +322,13 @@ def run(cfg: StageConfig) -> None:
         rollout_model = copy.deepcopy(policy)
         backend = HFBackend(rollout_model, tokenizer)
     elif backend_name == "vllm":
-        backend = VllmBackend(cfg.model_name_or_path)  # 构造即报错（TODO-GPU 未验证）
+        backend = VllmBackend(cfg.model_name_or_path)  # 已实现，未真机验证（需 GPU）
+    elif backend_name == "sglang":
+        backend = SglangBackend(cfg.model_name_or_path)  # 已实现，未真机验证（需 GPU）
     else:
-        raise ValueError(f"async.backend 非法: {backend_name!r}, choose from mock/hf/vllm")
+        raise ValueError(
+            f"async.backend 非法: {backend_name!r}, choose from mock/hf/vllm/sglang"
+        )
 
     scorer = _make_scorer(rl_cfg)
     buffer = RolloutBuffer(capacity=int(ac.get("buffer_capacity", 8192)))
@@ -407,8 +414,12 @@ def run(cfg: StageConfig) -> None:
             )
             if step % sync_interval == 0:
                 version += 1
-                if isinstance(backend, HFBackend):
-                    backend.sync_from(policy)
+                # 有 sync_from 的后端（hf 拷副本 / vllm / sglang 推进
+                # 引擎）把新权重同步给 rollout 侧；mock 无真实权重，
+                # 只递增版本戳
+                sync_from = getattr(backend, "sync_from", None)
+                if callable(sync_from):
+                    sync_from(policy)
                 backend.set_policy_version(version)
     finally:
         producer.stop()

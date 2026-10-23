@@ -1,0 +1,36 @@
+# RLCD2：冻结参考 p0/p1 双读出 + Δ 评分奖励 + 组相对 trace 级 RL
+# 前提：model 与 ref_model 都是 rsft 产物（会产 trace、会读出）。
+# 数据：decision 格式（state + questions 带 answer），不需要 trace
+# （trace 由 policy 在线采样，奖励来自冻结模型的读出评分差）。
+# 用法：mfschat train --config examples/rlcd2.yaml
+stage: rlcd2
+
+model:
+  model_name_or_path: outputs/rsft
+  dtype: bfloat16
+
+data:
+  data_files: ["data/decision_questions.jsonl"]
+  format: decision
+
+rlcd2:
+  ref_model: outputs/rsft   # 冻结参考（p0/p1 都由它读出）
+  rule: brier                # 严格真值评分（scoring_rules 任一规则/复合）
+  num_traces: 4              # 每题采样 trace 数 G
+  gate: 0.9                  # 训练门限：max p0 >= 0.9 的题跳过（与推理门控同一配置）
+  budget: 3072               # 长度预算 B（超了才罚）
+  lam: 1.0e-4                # 超预算每 token 罚分
+  adv_clip: 5.0              # 组相对优势截断 ±5（不做 std 归一化）
+  kl_coef: 0.04              # k3 KL 正则系数（锚冻结参考）
+  temperature: 1.0
+  max_trace_length: 1024
+
+lora:
+  finetuning_type: lora
+  lora_rank: 16
+  lora_alpha: 32
+
+train:
+  lr: 1.0e-6
+  epochs: 1
+  output_dir: outputs/rlcd2

@@ -1,0 +1,28 @@
+# Reasoning SFT（RLCD2 前提）：让决策模型会产出 trace 并在 Answer 后读出
+# 数据二选一/混用：
+#  - decision 格式带 trace：{"state", "questions": [{name,type,options,answer,trace}]}
+#  - openai_messages 格式的通用 reasoning 语料（原样透传）
+# 产物作为 rlcd2 的 model 与 ref_model 起点。
+# 用法：mfschat train --config examples/rsft.yaml
+stage: rsft
+
+model:
+  model_name_or_path: Qwen/Qwen2.5-7B-Instruct
+  dtype: bfloat16
+
+data:
+  data_files: ["data/reasoning_traces.jsonl"]
+  format: decision
+  max_length: 4096
+
+lora:
+  finetuning_type: lora
+  lora_rank: 16
+  lora_alpha: 32
+
+train:
+  lr: 1.0e-4
+  epochs: 1
+  batch_size: 2
+  grad_accum: 8
+  output_dir: outputs/rsft

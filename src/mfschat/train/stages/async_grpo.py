@@ -1,0 +1,433 @@
+"""异步 GRPO stage：完全异步 rollout/training 解耦 + partial rollout。
+
+参考 MiMo-v2.6 技术报告的异步 GRPO 形态，结合本仓 TIM 治理
+（docs/train_inference_mismatch.md）：
+
+- **解耦**：RolloutProducer（train/async_rollout.py）在后台持续
+  采样：轨迹按段生成、完成打分入 RolloutBuffer；trainer 按组
+  消费完整组（同 prompt 的 G 条），两侧只通过缓冲与权重同步点
+  耦合。生成后端可插拔（mock / hf / vllm(TODO-GPU)）。
+- **partial rollout**：一条轨迹分多段生成，段间未完成的轨迹存
+  samples 层 TrajectoryStore，跨 trainer step 复用、不丢弃；
+  每段带 policy 版本戳，一条轨迹可跨多个权重版本——这是异步的
+  题中之义，陈旧度由版本戳度量、由 IS 校正兜底。
+- **staleness 校正**：每段生成时记录行为 logp；trainer 用当前
+  policy logp 与行为 logp 的逐 token 比率做重要性采样校正
+  （async.is_mode / is_clip_min / is_clip_max，命名与 grpo 的
+  vllm_is_* 对齐，语义同 TIS/MIS 谱系）；样本最旧段版本落后
+  当前版本超过 async.max_staleness 的整组在取批时丢弃（计数
+  可见，见 RolloutBuffer.stats）。
+
+为何新 stage 而非扩展 grpo：同步 grpo 走 TRL GRPOTrainer（生成
+与训练在同一调用内串行），异步管线需要自有 producer/trainer
+双循环与缓冲状态机，与 TRL 的 _generate_and_score_completions
+契约不兼容；手写 stage 与 ppo/rlcd2 同构。奖励仍走 rewards 层
+注册表（rl.reward_names），优势为组相对（中心化 + 可选 std
+缩放），可选 k3 KL 锚冻结参考模型（async.beta）。
+
+**验证边界**：本机无 GPU。CPU 已验证：mock/hf 后端下异步产消、
+partial 分段与跨版本恢复、staleness 过滤与 IS 校正数值（单测）。
+vLLM 后端未真机验证（async_rollout.VllmBackend 构造即报错，
+类注释有接真机要点）；真机吞吐/权重同步策略不在本 stage 结论内。
+
+cfg.extra 参数（-> 默认值）：
+    async.backend: mock | hf | vllm -> hf（vllm 需 GPU，未验证）
+    async.segment_tokens: int -> 64（partial rollout 段长）
+    async.max_total_tokens: int -> rl.max_completion_length 或 512
+    async.prompts_per_step: int -> train.batch_size 或 4（每步消费的组数）
+    async.max_steps: int -> 按 epochs × ceil(组数/prompts_per_step)
+    async.sync_interval: int -> 1（每 N 步把 policy 权重同步给 rollout 后端并递增版本）
+    async.max_staleness: int -> 2（样本最旧段版本落后上限，超限整组丢弃；None 不限）
+    async.wait_timeout: float -> 30.0（每步等完整组的超时秒数）
+    async.max_idle_rounds: int -> 3（连续等不到完整组的最大轮数，防死等）
+    async.is_mode: none | token_clip | token_truncate | token_mask | sequence -> token_truncate
+    async.is_clip_max / is_clip_min: float -> 依 mode（truncate 2.0；
+        mask [0.5, 5.0]；clip [0.0, 10.0]）
+    async.beta: float -> 0.0（k3 KL 系数，>0 时加载冻结参考模型）
+    async.scale_rewards: bool -> True（组优势除以组内 std，GRPO 口径）
+    async.store_snapshot: str | None -> None（退出时把未完成轨迹快照
+        写到该 json 路径，下次同路径自动恢复）
+    rl.num_generations / temperature / top_p: 同 grpo
+    rl.reward_names / reward_weights / reward_kwargs: 同 grpo（rewards 层注册表）
+    train.lr -> 1e-6；train.epochs -> 1
+"""
+
+from __future__ import annotations
+
+from ._common import (
+    grpo_rows,
+    load_causal_lm,
+    load_samples,
+    load_tokenizer,
+    make_reward_adapters,
+    maybe_apply_lora,
+    section,
+)
+from .base import StageConfig, register_stage
+
+IS_MODES = ("none", "token_clip", "token_truncate", "token_mask", "sequence")
+
+
+def compute_advantages(
+    samples, *, scale_rewards: bool = True, adv_clip: float | None = None
+) -> list[float]:
+    """组相对优势：按 group_id 分组，组内中心化（+可选 std 缩放/截断）。
+
+    与输入 samples 一一对齐返回。组的 reward 缺失（None）按 0 计；
+    单元素组优势恒 0（无组内对比信号）。
+    """
+    groups: dict[str, list[int]] = {}
+    for i, s in enumerate(samples):
+        groups.setdefault(s.group_id, []).append(i)
+    out = [0.0] * len(samples)
+    for idxs in groups.values():
+        rs = [float(samples[i].reward or 0.0) for i in idxs]
+        mean = sum(rs) / len(rs)
+        advs = [r - mean for r in rs]
+        if scale_rewards and len(rs) > 1:
+            var = sum(a * a for a in advs) / len(rs)
+            std = var**0.5
+            if std > 1e-8:
+                advs = [a / (std + 1e-4) for a in advs]
+        if adv_clip is not None:
+            advs = [max(-adv_clip, min(adv_clip, a)) for a in advs]
+        for i, a in zip(idxs, advs, strict=True):
+            out[i] = a
+    return out
+
+
+def is_weights(cur_logps, beh_logps, mode: str, clip_min=None, clip_max=None):
+    """重要性采样权重（返回 detached 张量，与 logps 同形状）。
+
+    cur/beh 为当前 policy 与行为 policy 的逐 token logp。mode：
+    - none：全 1（不校正，on-policy 同步采样时与普通 PG 等价）；
+    - token_clip：比率 clamp 到 [clip_min or 0, clip_max or +inf]；
+    - token_truncate（TIS）：比率截断到 clip_max（默认 2.0）；
+    - token_mask（MIS）：比率落在 [clip_min or 0.5, clip_max or 5.0]
+      外的 token 权重为 0；
+    - sequence：序列级比率（几何平均）clamp 后整序共用（GSPO 式），
+      返回标量张量（0 维），由 loss 组装时广播。
+    """
+    import torch
+
+    if mode not in IS_MODES:
+        raise ValueError(f"unknown is_mode {mode!r}, choose from {IS_MODES}")
+    if mode == "none":
+        return torch.ones_like(cur_logps)
+    log_ratio = (cur_logps - beh_logps).detach()
+    if mode == "sequence":
+        ratio = log_ratio.mean().exp()
+        lo = 0.0 if clip_min is None else float(clip_min)
+        hi = float("inf") if clip_max is None else float(clip_max)
+        return ratio.clamp(lo, hi)
+    ratio = log_ratio.exp()
+    if mode == "token_clip":
+        lo = 0.0 if clip_min is None else float(clip_min)
+        hi = float("inf") if clip_max is None else float(clip_max)
+        return ratio.clamp(lo, hi)
+    if mode == "token_truncate":
+        hi = 2.0 if clip_max is None else float(clip_max)
+        return ratio.clamp_max(hi)
+    # token_mask
+    lo = 0.5 if clip_min is None else float(clip_min)
+    hi = 5.0 if clip_max is None else float(clip_max)
+    return torch.where((ratio >= lo) & (ratio <= hi), ratio, torch.zeros_like(ratio))
+
+
+def token_logps(model, prompt_ids: list[int], token_ids: list[int], device):
+    """当前 policy 对已生成 token 的逐 token logp（带梯度）。"""
+    import torch
+    import torch.nn.functional as F
+
+    if not token_ids:
+        return torch.zeros(0, device=device)
+    p = torch.tensor(prompt_ids, dtype=torch.long, device=device)
+    r = torch.tensor(token_ids, dtype=torch.long, device=device)
+    full = torch.cat([p, r]).unsqueeze(0)
+    logits = model(input_ids=full).logits[0]
+    lp = F.log_softmax(logits[len(prompt_ids) - 1 : -1].float(), dim=-1)
+    return lp.gather(-1, r.unsqueeze(-1)).squeeze(-1)
+
+
+def async_grpo_loss(
+    model,
+    samples,
+    advantages: list[float],
+    *,
+    device,
+    ref_model=None,
+    beta: float = 0.0,
+    is_mode: str = "token_truncate",
+    is_clip_min=None,
+    is_clip_max=None,
+):
+    """组装一个 batch 的异步 GRPO 损失，返回 (loss, stats)。
+
+    每条样本：loss_i = -mean_t( w_t · A_i · logp_t )（sequence 模式
+    w 为整序标量）；可选 KL：+ beta · mean_t k3(ref, cur)（需 ref_model）。
+    stats 含 mean_is_weight / frac_masked / mean_abs_log_ratio，供
+    监控校正强度与陈旧漂移。
+    """
+    import torch
+
+    if len(samples) != len(advantages):
+        raise ValueError("samples 与 advantages 长度不一致")
+    pg_terms, kl_terms = [], []
+    w_all, lr_all = [], []
+    for s, adv in zip(samples, advantages, strict=True):
+        cur = token_logps(model, s.prompt_ids, s.token_ids, device)
+        if cur.numel() == 0:
+            continue
+        beh = torch.tensor(s.token_logps, dtype=torch.float32, device=device)
+        w = is_weights(cur, beh, is_mode, is_clip_min, is_clip_max)
+        if w.dim() == 0:  # sequence 模式：标量权重作用于整序
+            pg_terms.append(-(w * adv * cur).mean())
+            w_all.append(w.detach().reshape(1))
+        else:
+            pg_terms.append(-(w * float(adv) * cur).mean())
+            w_all.append(w.detach())
+        lr_all.append((cur - beh).detach().abs())
+        if beta > 0.0 and ref_model is not None:
+            with torch.no_grad():
+                lp_ref = token_logps(ref_model, s.prompt_ids, s.token_ids, device)
+            log_r = lp_ref - cur
+            kl_terms.append((torch.exp(log_r.clamp_max(30.0)) - log_r - 1.0).mean())
+    if not pg_terms:
+        raise ValueError("batch 内无可训练 token（样本全为空生成）")
+    loss = torch.stack(pg_terms).mean()
+    if kl_terms:
+        loss = loss + float(beta) * torch.stack(kl_terms).mean()
+    w_cat = torch.cat(w_all) if w_all else torch.zeros(1)
+    lr_cat = torch.cat(lr_all) if lr_all else torch.zeros(1)
+    stats = {
+        "mean_is_weight": float(w_cat.mean()),
+        "frac_zero_weight": float((w_cat == 0).float().mean()),
+        "mean_abs_log_ratio": float(lr_cat.mean()),
+        "n_samples": len(pg_terms),
+    }
+    return loss, stats
+
+
+def _make_scorer(rl_cfg: dict):
+    """registry reward 名 -> producer scorer（(prompt, completion) -> float）。
+
+    与 grpo stage 同口径：多个 reward 适配器按 reward_weights 加权和
+    （配置为 dict 时按名取权，缺省等权）。
+    """
+    reward_names = rl_cfg.get("reward_names", ["math_accuracy"])
+    adapters = make_reward_adapters(reward_names, rl_cfg.get("reward_kwargs", {}) or {})
+    weights_cfg = rl_cfg.get("reward_weights")
+    if isinstance(weights_cfg, dict):
+        weights = [float(weights_cfg.get(n, 1.0)) for n in reward_names]
+    elif weights_cfg:
+        weights = [float(x) for x in weights_cfg]
+    else:
+        weights = [1.0] * len(adapters)
+
+    def scorer(prompt_text: str, completion_text: str) -> float:
+        total = 0.0
+        for ad, w in zip(adapters, weights, strict=True):
+            total += w * float(ad([prompt_text], [completion_text])[0])
+        return total
+
+    return scorer
+
+
+@register_stage("async_grpo")
+def run(cfg: StageConfig) -> None:
+    import copy
+    import json as _json
+    import math as _math
+    import os as _os
+
+    import torch
+
+    from mfschat.data.samples.rollout_buffer import RolloutBuffer, TrajectoryStore
+    from mfschat.train.async_rollout import (
+        HFBackend,
+        MockBackend,
+        RolloutProducer,
+        VllmBackend,
+    )
+
+    ac = section(cfg, "async")
+    rl_cfg = section(cfg, "rl")
+    model_cfg = section(cfg, "model")
+    train_cfg = dict(section(cfg, "train"))
+    train_cfg.setdefault("lr", 1e-6)
+    train_cfg.setdefault("epochs", 1)
+
+    backend_name = str(ac.get("backend", "hf"))
+    group_size = int(rl_cfg.get("num_generations", 8))
+    segment_tokens = int(ac.get("segment_tokens", 64))
+    max_total = int(ac.get("max_total_tokens", rl_cfg.get("max_completion_length", 512)))
+    prompts_per_step = int(ac.get("prompts_per_step", train_cfg.get("batch_size", 4)))
+    sync_interval = max(1, int(ac.get("sync_interval", 1)))
+    max_staleness = ac.get("max_staleness", 2)
+    max_staleness = None if max_staleness is None else int(max_staleness)
+    wait_timeout = float(ac.get("wait_timeout", 30.0))
+    max_idle = int(ac.get("max_idle_rounds", 3))
+    is_mode = str(ac.get("is_mode", "token_truncate"))
+    if is_mode not in IS_MODES:
+        raise ValueError(f"async.is_mode 非法: {is_mode!r}, choose from {IS_MODES}")
+    beta = float(ac.get("beta", 0.0))
+    snapshot_path = ac.get("store_snapshot")
+
+    samples = load_samples(cfg)
+    tokenizer = load_tokenizer(cfg.model_name_or_path, model_cfg)
+    if tokenizer.pad_token is None:
+        tokenizer.pad_token = tokenizer.eos_token
+    rows = grpo_rows(samples, tokenizer)
+    if not rows:
+        raise ValueError("无有效 GRPO prompt（async_grpo 需 prompt 样本）")
+    prompts = []
+    for i, r in enumerate(rows):
+        prompts.append(
+            {
+                "prompt_id": f"p{i}",
+                "group_id": f"g{i}",
+                "text": r["prompt"],
+                "prompt_ids": tokenizer(r["prompt"])["input_ids"],
+            }
+        )
+    print(
+        f"[mfschat][async_grpo] prompt 组数: {len(prompts)}，"
+        f"G={group_size}，backend={backend_name}"
+    )
+
+    policy = load_causal_lm(cfg.model_name_or_path, model_cfg, section(cfg, "parallel"))
+    policy = maybe_apply_lora(policy, cfg)
+    device = next(policy.parameters()).device
+
+    ref = None
+    if beta > 0.0:
+        ref = copy.deepcopy(policy).eval()
+        for p in ref.parameters():
+            p.requires_grad_(False)
+        print("[mfschat][async_grpo] KL 参考模型已加载（冻结）")
+
+    # ---- 生成后端：rollout 用独立权重副本，与 trainer 阶段性同步
+    if backend_name == "mock":
+        backend = MockBackend(
+            vocab_size=len(tokenizer),
+            eos_id=int(tokenizer.eos_token_id or 2),
+            seed=int(ac.get("mock_seed", 0)),
+            min_len=int(ac.get("mock_min_len", 8)),
+            max_len=int(ac.get("mock_max_len", max_total)),
+        )
+    elif backend_name == "hf":
+        rollout_model = copy.deepcopy(policy)
+        backend = HFBackend(rollout_model, tokenizer)
+    elif backend_name == "vllm":
+        backend = VllmBackend(cfg.model_name_or_path)  # 构造即报错（TODO-GPU 未验证）
+    else:
+        raise ValueError(f"async.backend 非法: {backend_name!r}, choose from mock/hf/vllm")
+
+    scorer = _make_scorer(rl_cfg)
+    buffer = RolloutBuffer(capacity=int(ac.get("buffer_capacity", 8192)))
+    store = TrajectoryStore()
+    if snapshot_path and _os.path.exists(snapshot_path):
+        n_rec = store.restore(_json.loads(open(snapshot_path, encoding="utf-8").read()))
+        print(f"[mfschat][async_grpo] 从快照恢复未完成轨迹 {n_rec} 条: {snapshot_path}")
+
+    producer = RolloutProducer(
+        backend,
+        buffer,
+        store,
+        prompts,
+        group_size=group_size,
+        segment_tokens=segment_tokens,
+        max_total_tokens=max_total,
+        scorer=scorer,
+        tokenizer=tokenizer,
+        temperature=float(rl_cfg.get("temperature", 1.0)) or 1.0,
+        top_p=float(rl_cfg.get("top_p", 1.0)),
+        max_epochs=None,  # 持续采样，由 trainer 步数决定何时停
+    )
+
+    epochs = int(train_cfg["epochs"])
+    default_steps = epochs * _math.ceil(len(prompts) / max(1, prompts_per_step))
+    max_steps = int(ac.get("max_steps", default_steps))
+    params = [p for p in policy.parameters() if p.requires_grad]
+    optim = torch.optim.AdamW(params, lr=float(train_cfg["lr"]))
+
+    version = 0
+    backend.set_policy_version(version)
+    producer.start()
+    print(
+        f"[mfschat][async_grpo] producer 已启动，max_steps={max_steps}，"
+        f"sync_interval={sync_interval}"
+    )
+    idle = 0
+    try:
+        for step in range(1, max_steps + 1):
+            batch = buffer.wait_groups(
+                prompts_per_step,
+                group_size,
+                timeout=wait_timeout,
+                current_version=version,
+                max_staleness=max_staleness,
+            )
+            if not batch:
+                idle += 1
+                print(
+                    f"[mfschat][async_grpo] step {step}: 等不到完整组 "
+                    f"(idle {idle}/{max_idle})，buffer={buffer.stats()}"
+                )
+                if idle >= max_idle:
+                    print("[mfschat][async_grpo] 连续空转达上限，提前结束")
+                    break
+                continue
+            idle = 0
+            advs = compute_advantages(
+                batch, scale_rewards=bool(ac.get("scale_rewards", True))
+            )
+            loss, stats = async_grpo_loss(
+                policy,
+                batch,
+                advs,
+                device=device,
+                ref_model=ref,
+                beta=beta,
+                is_mode=is_mode,
+                is_clip_min=ac.get("is_clip_min"),
+                is_clip_max=ac.get("is_clip_max"),
+            )
+            optim.zero_grad()
+            loss.backward()
+            torch.nn.utils.clip_grad_norm_(params, 1.0)
+            optim.step()
+            mean_r = sum(float(s.reward or 0.0) for s in batch) / len(batch)
+            mean_stale = sum(s.staleness(version) for s in batch) / len(batch)
+            print(
+                f"[mfschat][async_grpo] step {step}/{max_steps} loss={float(loss.detach()):.4f} "
+                f"reward={mean_r:.4f} stale={mean_stale:.2f} "
+                f"is_w={stats['mean_is_weight']:.3f} |logr|={stats['mean_abs_log_ratio']:.4f} "
+                f"buffer={buffer.stats()}"
+            )
+            if step % sync_interval == 0:
+                version += 1
+                if isinstance(backend, HFBackend):
+                    backend.sync_from(policy)
+                backend.set_policy_version(version)
+    finally:
+        producer.stop()
+        if snapshot_path:
+            snaps = store.snapshot()
+            with open(snapshot_path, "w", encoding="utf-8") as f:
+                _json.dump(snaps, f, ensure_ascii=False)
+            print(f"[mfschat][async_grpo] 未完成轨迹快照 {len(snaps)} 条 -> {snapshot_path}")
+
+    policy.save_pretrained(cfg.output_dir)
+    tokenizer.save_pretrained(cfg.output_dir)
+    print(f"[mfschat][async_grpo] 完成，最终 policy 版本 {version}，模型已保存到 {cfg.output_dir}")
+
+
+__all__ = [
+    "IS_MODES",
+    "async_grpo_loss",
+    "compute_advantages",
+    "is_weights",
+    "run",
+    "token_logps",
+]

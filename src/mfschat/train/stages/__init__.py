@@ -1,6 +1,7 @@
 """训练 stages 入口：import 即注册全部 stage."""
 
 from . import (
+    async_grpo,
     decision,
     dpo,
     embed,
@@ -26,6 +27,7 @@ from .base import STAGE_REGISTRY, StageConfig, register_stage, run_stage
 __all__ = [
     "STAGE_REGISTRY",
     "StageConfig",
+    "async_grpo",
     "decision",
     "rlcd",
     "rlcd2",

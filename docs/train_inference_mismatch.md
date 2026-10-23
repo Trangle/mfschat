@@ -57,6 +57,7 @@ system prompt/模板与线上服务模板不一致。
 |---|---|---|
 | GRPO / RLOO（vLLM 采样） | 采样器与训练器精度/内核差异；TRL 的 vLLM IS 校正此前未在配置中暴露，用户无从调整 | **已修复**：`rl.vllm_is_correction / vllm_is_mode / vllm_is_clip_max / vllm_is_clip_min` 已接入（默认 correction=true、mode=sequence_mask）。量化采样建议 mode=token_truncate 并设 clip |
 | GRPO / RLOO（HF 采样） | 同进程同权重，TIM 仅来自 generate 的 KV-cache 路径与采样参数；TRL 以 old logprob 比率处理 | 可接受；采样参数（temperature/top_p/top_k）即策略定义的一部分，`rl.*` 中显式配置，不要与线上服务参数混用而不自知 |
+| 异步 GRPO（async_grpo） | 时间层陈旧的极端形态：rollout 与 trainer 解耦，一条轨迹可跨多个 policy 版本分段生成（partial rollout） | **框架已落地**：每段带 policy 版本戳 + 逐 token 行为 logp；trainer 取批时按最旧段版本 staleness 过滤（`async.max_staleness`），损失用行为 logp 做 IS 校正（`async.is_mode/is_clip_*`，TIS/MIS/序列级谱系）；未完成轨迹存 TrajectoryStore 跨 step 复用。vLLM 后端未真机验证（TODO-GPU），当前以 mock/hf 后端在 CPU 冒烟 |
 | OPD / MOPD（蒸馏） | 学生 rollout 在训练器内生成，无引擎间 TIM；教师/学生在不同 dtype 时有分布差异 | 注意 `model.dtype` 两侧一致即可 |
 | DPO / RM / KTO（离线） | 行为策略与当前策略的分布差距；负梯度无界问题 | 用 beta 约束 + 参考模型（已有）；数据越旧、偏离越大时优先刷新数据（RLCD/飞轮生成新对）而非加大 epoch |
 | SFT packing | 旧实现把多样本拼成一条序列且 attention_mask 全 1，后样本 attend 前样本（上下文层不一致） | **已修复**：定长块打包 `pack_to_blocks`——样本整体装入 max_length 定长块（填满显存、步长可预测），position_ids 按样本重置，FA2/FA3 按 position_ids 生成 cu_seqlens 走 varlen（注意力 block-diagonal 分组隔离）；样本内多轮 labels 锯齿（非 assistant 段 -100）保留，样本首 token label 置 -100 切断跨界 loss；非 FA 仅 position 隔离并打印告警。PT 的流式 packing 是语料流语义，保留原实现 |

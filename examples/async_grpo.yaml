@@ -1,0 +1,47 @@
+# 异步 GRPO 示例：完全异步 rollout/training 解耦 + partial rollout
+# 用法：mfschat train --config examples/async_grpo.yaml
+# 说明：producer 后台持续采样（轨迹分段生成、跨 step/跨版本复用），
+# trainer 按组消费并做 staleness 重要性采样校正。生成后端可插拔：
+# hf（本地模型副本，CPU/单机可冒烟）/ mock（确定性伪生成，管线联调）/
+# vllm（TODO：需 GPU 真机，当前未验证，启用会直接报错并给出要点）。
+stage: async_grpo
+
+model:
+  model_name_or_path: Qwen/Qwen2.5-7B-Instruct
+  dtype: bfloat16
+
+data:
+  data_files: ["data/math_prompts.jsonl"]
+  format: openai_messages
+  max_length: 2048
+
+async:
+  backend: hf               # hf | mock | vllm(TODO-GPU)
+  segment_tokens: 64        # partial rollout 段长：一条轨迹分多段生成
+  max_total_tokens: 512     # 单轨迹总长上限（截断计 truncated）
+  prompts_per_step: 4       # trainer 每步消费的组数（组 = 同 prompt 的 G 条）
+  sync_interval: 1          # 每 N 步把 policy 权重同步给 rollout 后端并递增版本戳
+  max_staleness: 2          # 样本最旧段版本落后超过此值 -> 整组丢弃（计数见日志）
+  is_mode: token_truncate   # staleness 校正：none/token_clip/token_truncate/token_mask/sequence
+  is_clip_max: 2.0
+  beta: 0.0                 # >0 时启用 k3 KL 锚（冻结参考模型）
+  scale_rewards: true       # 组优势除以组内 std（GRPO 口径）
+  # store_snapshot: outputs/async_grpo/inflight.json  # 未完成轨迹快照/恢复
+
+rl:
+  num_generations: 8        # 每 prompt 采样组大小 G
+  temperature: 1.0
+  top_p: 1.0
+  reward_names:             # 走 mfschat.data.rewards.REWARD_REGISTRY
+    - math_accuracy
+  reward_weights:
+    math_accuracy: 1.0
+
+train:
+  lr: 1.0e-6
+  epochs: 1
+  batch_size: 4
+  output_dir: outputs/async_grpo
+
+parallel:
+  backend: none

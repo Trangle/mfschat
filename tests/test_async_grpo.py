@@ -3,9 +3,12 @@
 - samples 层：RolloutSample 聚合/版本戳/staleness、TrajectoryStore
   快照恢复与过期、RolloutBuffer 整组取批/陈旧丢弃/溢出计数；
 - MockBackend 分段可复现性（任意分段拼接 == 一次性生成）；
-- RolloutProducer 同步驱动：partial 分段跨版本完成、打分入缓冲、
+- RolloutProducer 同步驱动：partial 分段完成、跨版本三档门控
+  （allow 旧行为 / strict 默认丢弃 / sync 同步钩子）、打分入缓冲、
   中途 snapshot/restore 后轨迹前缀保持并完成；
-- IS 校正数值：各 mode 权重、staleness 校正对 loss 的影响方向；
+- 默认 staleness=1（常量）与显式传 2 的向后兼容；
+- IS 校正数值：各 mode 权重、两因子拆分（split_is_log_ratio）
+  恒等性与 loss stats 分开计量、staleness 校正对 loss 的影响方向；
 - stage 端到端：tiny 模型 + mock/hf 后端各跑一轮冒烟；
 - vLLM/SGLang 后端：fake 引擎边界（请求构造、行为 logp 提取、
   finish_reason 各取值映射、权重同步调用序列），未真机验证。
@@ -162,7 +165,13 @@ def test_mock_backend_partial_then_finish():
 # ------------------------------------------------------------ Producer
 
 
-def _producer(segment_tokens=3, max_epochs=1, scorer=None):
+def _producer(
+    segment_tokens=3,
+    max_epochs=1,
+    scorer=None,
+    version_mode="strict",
+    resume_sync_hook=None,
+):
     from mfschat.data.samples.rollout_buffer import RolloutBuffer, TrajectoryStore
     from mfschat.train.async_rollout import MockBackend, RolloutProducer
 
@@ -183,12 +192,16 @@ def _producer(segment_tokens=3, max_epochs=1, scorer=None):
         max_total_tokens=64,
         scorer=scorer or (lambda p, c: 1.0 if "3" in c else 0.0),
         max_epochs=max_epochs,
+        trajectory_version_mode=version_mode,
+        resume_sync_hook=resume_sync_hook,
     )
     return prod, backend, buffer, store
 
 
 def test_producer_partial_rollout_cross_version():
-    prod, backend, buffer, store = _producer()
+    # 注：此用例专门验证 allow 模式的旧跨版本语义，故显式传
+    # version_mode="allow"；producer/stage 的默认已改为 strict。
+    prod, backend, buffer, store = _producer(version_mode="allow")
     # 第一步：每条轨迹只走一段（7 token 目标 / 段长 3 -> 未完成）
     prod.run_once()
     assert len(store) == 4 and buffer.stats()["n_put"] == 0
@@ -205,6 +218,125 @@ def test_producer_partial_rollout_cross_version():
         assert len(s.segments) >= 2  # 确实分段
         assert s.versions[0] == 0 and s.versions[-1] == 1  # 跨版本轨迹
         assert len(s.token_ids) == 7
+
+
+def test_producer_strict_is_default_and_drops_on_version_change():
+    # max_epochs=2：被丢的 epoch0 轨迹由 epoch1 的新轨迹补上
+    prod, backend, buffer, store = _producer(max_epochs=2)  # 不传 mode -> 默认 strict
+    assert prod.trajectory_version_mode == "strict"
+    prod.run_once()
+    assert len(store) == 4  # 4 条轨迹各有一段 v0，未完成
+    backend.set_policy_version(1)
+    prod.run_once()  # 版本已变：strict 下整条丢弃，不续跑
+    assert len(store) == 0 and buffer.stats()["n_put"] == 0
+    assert prod.stats()["n_strict_dropped"] == 4
+    # 后续新轨迹在 v1 内开/完，全部钉死单版本
+    while prod.run_once():
+        pass
+    out = buffer.take_groups(2, 2)
+    assert len(out) == 4
+    for s in out:
+        assert set(s.versions) == {1}
+
+
+def test_producer_sync_mode_custom_hook_called_and_completes():
+    calls: list[str] = []
+    prod, backend, buffer, store = _producer(
+        version_mode="sync", resume_sync_hook=lambda traj: calls.append(traj.traj_id)
+    )
+    prod.run_once()
+    backend.set_policy_version(1)
+    while prod.run_once():
+        pass
+    assert prod.done and len(store) == 0
+    assert len(calls) >= 4  # 每条跨版本轨迹续跑前至少同步一次
+    assert prod.stats()["n_resume_syncs"] == len(calls)
+    out = buffer.take_groups(2, 2)
+    assert len(out) == 4
+    for s in out:  # 同步后仍跨版本完成（与 allow 的完成形态一致）
+        assert s.versions[0] == 0 and s.versions[-1] == 1
+
+
+def test_producer_sync_mode_falls_back_to_backend_hook():
+    # 未注入自定义钩子时走后端 sync_for_resume 计数钩子（mock 无真权重）
+    prod, backend, buffer, store = _producer(version_mode="sync")
+    prod.run_once()
+    backend.set_policy_version(1)
+    while prod.run_once():
+        pass
+    assert backend.resume_sync_calls >= 4
+    assert prod.stats()["n_resume_syncs"] == backend.resume_sync_calls
+    assert len(buffer.take_groups(2, 2)) == 4
+
+
+def test_producer_invalid_version_mode():
+    from mfschat.data.samples.rollout_buffer import RolloutBuffer, TrajectoryStore
+    from mfschat.train.async_rollout import MockBackend, RolloutProducer
+
+    with pytest.raises(ValueError, match="trajectory_version_mode"):
+        RolloutProducer(
+            MockBackend(),
+            RolloutBuffer(),
+            TrajectoryStore(),
+            [{"prompt_id": "p0", "group_id": "g0", "text": "x", "prompt_ids": [1]}],
+            trajectory_version_mode="bogus",
+        )
+
+
+def test_default_max_staleness_is_one_and_explicit_two_still_usable():
+    from mfschat.data.samples.rollout_buffer import RolloutBuffer
+    from mfschat.train.stages.async_grpo import DEFAULT_MAX_STALENESS
+
+    assert DEFAULT_MAX_STALENESS == 1
+    # 向后兼容：显式 max_staleness=2 时，落后恰好 2 的样本不丢
+    buf = RolloutBuffer(capacity=10)
+    for _ in range(2):
+        buf.put(_sample(gid="g0", segs=[_seg([3], version=0, finished=True)]))
+    out = buf.take_groups(1, 2, current_version=2, max_staleness=2)
+    assert len(out) == 2 and buf.stats()["n_stale_dropped"] == 0
+    # 而默认口径 1 下同样的样本会被丢
+    buf2 = RolloutBuffer(capacity=10)
+    for _ in range(2):
+        buf2.put(_sample(gid="g0", segs=[_seg([3], version=0, finished=True)]))
+    out2 = buf2.take_groups(1, 2, current_version=2, max_staleness=DEFAULT_MAX_STALENESS)
+    assert out2 == [] and buf2.stats()["n_stale_dropped"] == 2
+
+
+def test_segment_train_logps_roundtrip_and_aggregation():
+    from mfschat.data.samples.rollout_buffer import RolloutSegment
+
+    seg = RolloutSegment(
+        token_ids=[3, 4],
+        token_logps=[-1.0, -2.0],
+        policy_version=1,
+        train_token_logps=[-0.9, -1.8],
+    )
+    back = RolloutSegment.from_dict(seg.to_dict())
+    assert back.train_token_logps == [-0.9, -1.8]
+    # 旧快照（无该字段）可解析，值为 None
+    old = RolloutSegment.from_dict(
+        {"token_ids": [3], "token_logps": [-1.0], "policy_version": 0}
+    )
+    assert old.train_token_logps is None
+    with pytest.raises(ValueError):
+        RolloutSegment(
+            token_ids=[3], token_logps=[-1.0], policy_version=0, train_token_logps=[]
+        )
+    # 样本聚合：全段带齐才有值，任一段缺失 -> None
+    full = _sample(
+        segs=[
+            RolloutSegment([3], [-1.0], 0, train_token_logps=[-0.9]),
+            RolloutSegment([4], [-2.0], 0, finished=True, train_token_logps=[-1.9]),
+        ]
+    )
+    assert full.train_token_logps == [-0.9, -1.9]
+    mixed = _sample(
+        segs=[
+            RolloutSegment([3], [-1.0], 0, train_token_logps=[-0.9]),
+            _seg([4], finished=True),
+        ]
+    )
+    assert mixed.train_token_logps is None
 
 
 def test_producer_snapshot_restore_midflight():
@@ -618,6 +750,65 @@ def test_is_weights_modes():
     assert float(w) == pytest.approx(math.exp((0.0 - 1.0 + 1.5) / 3))
     with pytest.raises(ValueError):
         is_weights(cur, beh, "bogus")
+
+
+def test_is_split_components():
+    torch = pytest.importorskip("torch")
+    from mfschat.train.stages.async_grpo import is_weights, split_is_log_ratio
+
+    cur = torch.tensor([-1.0, -2.0, -0.5])
+    beh = torch.tensor([-1.0, -1.0, -2.0])  # 推理引擎产出的行为 logp
+    train_beh = torch.tensor([-0.9, -1.2, -1.8])  # 同版本 trainer 侧 old logp
+    total, disc, stale = split_is_log_ratio(cur, beh, train_beh)
+    assert torch.allclose(disc, train_beh - beh)  # 训练-推理分布差
+    assert torch.allclose(stale, cur - train_beh)  # 策略过期
+    assert torch.allclose(disc + stale, total)  # 两因子恒等重组总比率
+    # 缺 trainer 侧 old logp：两因子不可分（missing old logits）
+    total2, disc2, stale2 = split_is_log_ratio(cur, beh)
+    assert torch.allclose(total2, total) and disc2 is None and stale2 is None
+    # 拆分不改变权重数值
+    w1 = is_weights(cur, beh, "token_truncate", clip_max=10.0)
+    w2 = is_weights(cur, beh, "token_truncate", clip_max=10.0, train_beh_logps=train_beh)
+    assert torch.allclose(w1, w2)
+
+
+def test_async_loss_reports_split_stats_only_with_train_logps():
+    torch = pytest.importorskip("torch")
+    from mfschat.data.samples.rollout_buffer import RolloutSegment
+    from mfschat.train.stages.async_grpo import async_grpo_loss
+
+    class _ConstModel(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.logit = torch.nn.Parameter(torch.zeros(8))
+
+        def forward(self, input_ids=None, **kw):
+            n = input_ids.shape[1]
+            logits = self.logit.repeat(n, 1).unsqueeze(0)
+            return type("O", (), {"logits": logits})()
+
+    model = _ConstModel()
+    kw = {"device": "cpu", "is_mode": "token_truncate", "is_clip_max": 10.0}
+    # train logp == 行为 logp -> 分布差因子为 0，过期因子即总比率
+    s = _sample(
+        segs=[
+            RolloutSegment(
+                [3, 4, 5, 6],
+                [-4.0] * 4,
+                0,
+                finished=True,
+                train_token_logps=[-4.0] * 4,
+            )
+        ],
+        reward=1.0,
+    )
+    _, st = async_grpo_loss(model, [s], [1.0], **kw)
+    assert st["mean_abs_is_discrepancy"] == pytest.approx(0.0)
+    assert st["mean_abs_is_staleness"] == pytest.approx(st["mean_abs_log_ratio"])
+    # 无 train logp 的样本：不报告拆分项（不可分，不编造）
+    s2 = _sample(segs=[_seg([3, 4, 5, 6], finished=True)], reward=1.0)
+    _, st2 = async_grpo_loss(model, [s2], [1.0], **kw)
+    assert "mean_abs_is_discrepancy" not in st2 and "mean_abs_is_staleness" not in st2
 
 
 def test_compute_advantages_groupwise():

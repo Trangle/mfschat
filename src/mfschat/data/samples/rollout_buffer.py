@@ -3,9 +3,13 @@
 为 train/stages/async_grpo（完全异步 GRPO + partial rollout）提供：
 
 - RolloutSegment / RolloutSample：轨迹按段（segment）组织——每段记录
-  生成它的 policy 版本戳与逐 token 行为 logp。一条轨迹可跨多个
-  policy 版本分段生成（partial rollout），trainer 消费时用记录的
-  行为 logp 做重要性采样校正，版本戳用于 staleness 过滤与诊断；
+  生成它的 policy 版本戳与逐 token 行为 logp。轨迹能否跨 policy
+  版本分段续跑由 producer 的 trajectory_version_mode 门控（见
+  train/async_rollout.py：strict/sync/allow，默认 strict），本层
+  只负责如实记录；段可选带 train_token_logps（同一行为版本下
+  trainer 侧重算的 old logp）——它是 IS 比拆分"训练-推理分布差"
+  与"策略过期"两因子的来源（arXiv:2605.12070），无后端填写时
+  为 None，两因子纠缠、不可分开计量；
 - TrajectoryStore：未完成轨迹的在途存储，段间暂停/恢复，支持
   snapshot/restore（进程重启后继续未完成轨迹）与按版本过期清理；
 - RolloutBuffer：线程安全的完成样本缓冲，producer 持续 put，
@@ -33,26 +37,40 @@ class RolloutSegment:
     token_logps: list[float]  # 与 token_ids 等长：生成时的行为（behavior）logp
     policy_version: int
     finished: bool = False  # 本段结束时轨迹是否完结（EOS 或长度上限截断）
+    # 同一行为版本下 trainer 侧的 old logp（训练引擎重算），与
+    # token_logps（推理引擎产出）之差即"训练-推理分布差"因子；
+    # 目前无后端填写（缺失正是 arXiv:2605.12070 的 missing old
+    # logits 问题），为 None 时 IS 两因子不可分。
+    train_token_logps: list[float] | None = None
 
     def __post_init__(self) -> None:
         if len(self.token_ids) != len(self.token_logps):
             raise ValueError("segment token_ids 与 token_logps 长度不一致")
+        if self.train_token_logps is not None and len(self.train_token_logps) != len(
+            self.token_ids
+        ):
+            raise ValueError("segment token_ids 与 train_token_logps 长度不一致")
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        d: dict[str, Any] = {
             "token_ids": list(self.token_ids),
             "token_logps": list(self.token_logps),
             "policy_version": self.policy_version,
             "finished": self.finished,
         }
+        if self.train_token_logps is not None:
+            d["train_token_logps"] = list(self.train_token_logps)
+        return d
 
     @classmethod
     def from_dict(cls, d: dict[str, Any]) -> RolloutSegment:
+        ttl = d.get("train_token_logps")
         return cls(
             token_ids=[int(x) for x in d["token_ids"]],
             token_logps=[float(x) for x in d["token_logps"]],
             policy_version=int(d["policy_version"]),
             finished=bool(d.get("finished", False)),
+            train_token_logps=None if ttl is None else [float(x) for x in ttl],
         )
 
 
@@ -79,6 +97,13 @@ class RolloutSample:
     @property
     def token_logps(self) -> list[float]:
         return [x for s in self.segments for x in s.token_logps]
+
+    @property
+    def train_token_logps(self) -> list[float] | None:
+        """全段的 trainer 侧 old logp；任一段缺失即整体 None（不可分）。"""
+        if not self.segments or any(s.train_token_logps is None for s in self.segments):
+            return None
+        return [x for s in self.segments for x in (s.train_token_logps or [])]
 
     @property
     def finished(self) -> bool:

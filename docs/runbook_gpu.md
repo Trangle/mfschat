@@ -137,8 +137,8 @@ rl:
   vllm_tensor_parallel_size: 1
 ```
 
-`rl.loss_type`：grpo / dapo / dr_grpo / gspo / cispo / sapo / luspo / vespo
-（TRL 1.15 实测支持列表；TRL 已移除 PPO，mfschat 不再提供 PPO stage）。
+`rl.loss_type`：grpo / bnpo / dapo / dr_grpo / gspo / cispo / sapo / luspo / vespo
+（TRL 1.15 实测支持列表；另有本仓包装 grpo_lambda、igrpo，见 grpo stage 注释）。
 
 ## 8. 评测与飞轮
 

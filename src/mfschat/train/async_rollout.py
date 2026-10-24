@@ -23,8 +23,13 @@ RolloutProducer：后台线程（或同步 run_once 驱动）。以组为调度
 单位：每条 prompt 开 group_size 条轨迹，轨迹按 segment_tokens
 分段生成；段间未完成的轨迹存 TrajectoryStore（跨 trainer step
 复用而非丢弃），完成时打分（stage 注入的 scorer，走 rewards 层）
-并入 RolloutBuffer。每段落盘时打 backend.policy_version 版本戳，
-轨迹可天然跨版本（partial rollout 的题中之义）。
+并入 RolloutBuffer。每段落盘时打 backend.policy_version 版本戳。
+轨迹续跑跨版本由 trajectory_version_mode 门控（默认 strict）：
+- strict：轨迹钉死单权重版本，已生成段的版本 != 当前后端版本
+  时整条丢弃（计数 n_strict_dropped），不续跑；
+- sync：续跑前先过一次同步门控（stage 注入的 resume_sync_hook，
+  缺省走后端 sync_for_resume 钩子），同步后才用新版本续写；
+- allow：旧行为，直接跨版本续跑，靠逐段 IS 兜底。
 """
 
 from __future__ import annotations
@@ -70,12 +75,30 @@ class GenerationBackend(Protocol):
     def set_policy_version(self, v: int) -> None: ...
 
 
+#: 轨迹跨版本续跑的三档模式（stage 配置 async.trajectory_version_mode）。
+TRAJECTORY_VERSION_MODES = ("strict", "sync", "allow")
+
+
 class _BaseBackend:
     def __init__(self) -> None:
         self.policy_version = 0
+        self.resume_sync_calls = 0  # sync_for_resume 钩子被调用次数（可测）
 
     def set_policy_version(self, v: int) -> None:
         self.policy_version = int(v)
+
+    def sync_for_resume(self, traj: Any = None) -> None:
+        """sync 模式续跑跨版本轨迹前的同步钩子（默认实现只计数）。
+
+        注意：本钩子本身**不拷贝权重**——真实权重同步需要 trainer
+        侧 policy 句柄，走已有的 sync_from(policy) 入口（HF 的
+        load_state_dict / vLLM 的 load_weights / SGLang 的 refit
+        session），由 stage 在同步点调用、或由 stage 注入
+        producer 的 resume_sync_hook 在续跑前调用。无句柄时（如
+        MockBackend 本无真实权重）这里只记录门控发生过一次，
+        不假装已完成真同步。
+        """
+        self.resume_sync_calls += 1
 
 
 _FINISH_REASON_TABLE = {"stop": True, "length": False, "abort": False, "tool_calls": True}
@@ -580,9 +603,15 @@ class RolloutProducer:
     开 group_size 条轨迹，traj_id = f"{group_id}#{epoch}:{slot}"。
 
     run_once() 同步推进一步：所有活跃轨迹各生成一段——完成者打分
-    入 buffer，未完成者回 store 等下一步（可跨 trainer 多个 step、
-    跨 policy 多个版本）。start() 起后台线程循环 run_once；
+    入 buffer，未完成者回 store 等下一步（可跨 trainer 多个 step；
+    能否跨 policy 版本续跑由 trajectory_version_mode 决定，默认
+    strict 钉死单版本）。start() 起后台线程循环 run_once；
     测试可不起线程、直接调 run_once 精确控制步调与版本切换。
+
+    trajectory_version_mode（见模块注释）：strict（默认）/ sync /
+    allow。sync 时续跑前调用 resume_sync_hook(traj)；未注入时
+    退化为后端 sync_for_resume() 钩子（只计数、无真实权重，
+    见 _BaseBackend.sync_for_resume 的注记）。
     """
 
     def __init__(
@@ -600,11 +629,18 @@ class RolloutProducer:
         temperature: float = 1.0,
         top_p: float = 1.0,
         max_epochs: int | None = None,
+        trajectory_version_mode: str = "strict",
+        resume_sync_hook: Callable[[RolloutSample], None] | None = None,
     ) -> None:
         if not prompts:
             raise ValueError("prompts 不能为空")
         if group_size <= 0 or segment_tokens <= 0 or max_total_tokens <= 0:
             raise ValueError("group_size/segment_tokens/max_total_tokens 必须为正")
+        if trajectory_version_mode not in TRAJECTORY_VERSION_MODES:
+            raise ValueError(
+                f"trajectory_version_mode 非法: {trajectory_version_mode!r}, "
+                f"choose from {TRAJECTORY_VERSION_MODES}"
+            )
         self.backend = backend
         self.buffer = buffer
         self.store = store
@@ -617,10 +653,14 @@ class RolloutProducer:
         self.temperature = temperature
         self.top_p = top_p
         self.max_epochs = max_epochs
+        self.trajectory_version_mode = trajectory_version_mode
+        self.resume_sync_hook = resume_sync_hook
         self.epoch = 0
         self.done = False
         self.n_completed = 0
         self.n_segments = 0
+        self.n_strict_dropped = 0  # strict 模式下因版本变化被丢弃的轨迹数
+        self.n_resume_syncs = 0  # sync 模式下续跑前同步门控触发次数
         self._next_prompt = 0  # 下一条待开轨迹的 prompt 下标（当前 epoch 内）
         self._next_slot = 0
         self._active: dict[str, dict[str, Any]] = {}  # traj_id -> prompt dict
@@ -663,9 +703,41 @@ class RolloutProducer:
         self._active[traj_id] = p
         return True
 
+    def _version_gate(self, traj: RolloutSample) -> bool:
+        """轨迹续跑的版本门控：返回 True 才允许生成下一段。
+
+        轨迹尚无已生成段、或全部段都产自当前后端版本时无跨版本
+        问题，直接放行。其余按 trajectory_version_mode 处理。
+        """
+        current = int(self.backend.policy_version)
+        if not traj.segments or all(v == current for v in traj.versions):
+            return True
+        if self.trajectory_version_mode == "strict":
+            # 钉死单版本：版本已变，整条丢弃（已从 store pop，不回存）
+            self.n_strict_dropped += 1
+            return False
+        if self.trajectory_version_mode == "sync":
+            self._sync_before_resume(traj)
+        return True  # sync 已同步 / allow 直接续跑（逐段 IS 兜底）
+
+    def _sync_before_resume(self, traj: RolloutSample) -> None:
+        """sync 模式的续跑前同步：优先 stage 注入的钩子（可调后端
+        已有的 sync_from(policy) 真同步入口）；未注入时走后端
+        sync_for_resume 钩子（默认只计数，见其注记，不冒充真同步）。"""
+        self.n_resume_syncs += 1
+        if self.resume_sync_hook is not None:
+            self.resume_sync_hook(traj)
+            return
+        hook = getattr(self.backend, "sync_for_resume", None)
+        if callable(hook):
+            hook(traj)
+
     def _step_trajectory(self, traj_id: str) -> None:
         traj = self.store.pop(traj_id)
         if traj is None:
+            self._active.pop(traj_id, None)
+            return
+        if not self._version_gate(traj):
             self._active.pop(traj_id, None)
             return
         out = self.backend.generate_segment(
@@ -760,10 +832,14 @@ class RolloutProducer:
             "n_segments": self.n_segments,
             "n_in_store": len(self.store),
             "backend_policy_version": int(self.backend.policy_version),
+            "trajectory_version_mode": self.trajectory_version_mode,
+            "n_strict_dropped": self.n_strict_dropped,
+            "n_resume_syncs": self.n_resume_syncs,
         }
 
 
 __all__ = [
+    "TRAJECTORY_VERSION_MODES",
     "GenerationBackend",
     "HFBackend",
     "MockBackend",

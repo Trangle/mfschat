@@ -9,14 +9,27 @@
   耦合。生成后端可插拔（mock / hf / vllm / sglang）。
 - **partial rollout**：一条轨迹分多段生成，段间未完成的轨迹存
   samples 层 TrajectoryStore，跨 trainer step 复用、不丢弃；
-  每段带 policy 版本戳，一条轨迹可跨多个权重版本——这是异步的
-  题中之义，陈旧度由版本戳度量、由 IS 校正兜底。
+  每段带 policy 版本戳。轨迹续跑能否跨权重版本由
+  async.trajectory_version_mode 门控（默认 strict：钉死单版本，
+  版本变了整条丢弃；sync：续跑前先同步；allow：旧行为，跨版本
+  续跑靠逐段 IS 兜底）——IS 修得了梯度、修不了状态分布，故
+  默认保守。
 - **staleness 校正**：每段生成时记录行为 logp；trainer 用当前
   policy logp 与行为 logp 的逐 token 比率做重要性采样校正
   （async.is_mode / is_clip_min / is_clip_max，命名与 grpo 的
   vllm_is_* 对齐，语义同 TIS/MIS 谱系）；样本最旧段版本落后
-  当前版本超过 async.max_staleness 的整组在取批时丢弃（计数
-  可见，见 RolloutBuffer.stats）。
+  当前版本超过 async.max_staleness（默认 1）的整组在取批时
+  丢弃（计数可见，见 RolloutBuffer.stats）。
+- **IS 因子拆分**（接口已留，arXiv:2605.12070）：总 log 比率
+  log p_cur − log p_beh 应拆为两项——训练-推理分布差
+  （log p_train@beh版本 − log p_beh，同版本、异引擎）与策略
+  过期（log p_cur − log p_train@beh版本，同引擎、异版本）。
+  split_is_log_ratio 做此拆分；段上 train_token_logps（trainer
+  侧 old logits）缺失时两项纠缠、不可分（missing old logits），
+  样本带齐该字段时 loss stats 分开报告两项的 |log ratio|。
+- TODO（放宽 staleness 的路线）：大 staleness（≥2）下想保持
+  稳定，需引入 GAC 类梯度对齐稳定器（arXiv:2603.01501），
+  不是只调大 async.max_staleness 默认值；稳定器未实现前默认 1。
 
 为何新 stage 而非扩展 grpo：同步 grpo 走 TRL GRPOTrainer（生成
 与训练在同一调用内串行），异步管线需要自有 producer/trainer
@@ -39,7 +52,10 @@ cfg.extra 参数（-> 默认值）：
     async.prompts_per_step: int -> train.batch_size 或 4（每步消费的组数）
     async.max_steps: int -> 按 epochs × ceil(组数/prompts_per_step)
     async.sync_interval: int -> 1（每 N 步把 policy 权重同步给 rollout 后端并递增版本）
-    async.max_staleness: int -> 2（样本最旧段版本落后上限，超限整组丢弃；None 不限）
+    async.max_staleness: int -> 1（最旧段版本落后上限，超限整组丢弃；
+        None 不限；显式传 2 仍可用）
+    async.trajectory_version_mode: strict | sync | allow -> strict
+        （轨迹续跑跨版本门控，语义见上文 partial rollout 条目）
     async.wait_timeout: float -> 30.0（每步等完整组的超时秒数）
     async.max_idle_rounds: int -> 3（连续等不到完整组的最大轮数，防死等）
     async.is_mode: none | token_clip | token_truncate | token_mask | sequence -> token_truncate
@@ -68,6 +84,9 @@ from ._common import (
 from .base import StageConfig, register_stage
 
 IS_MODES = ("none", "token_clip", "token_truncate", "token_mask", "sequence")
+
+#: async.max_staleness 缺省值：最旧段版本落后当前版本的上限（保守口径）。
+DEFAULT_MAX_STALENESS = 1
 
 
 def compute_advantages(
@@ -98,10 +117,38 @@ def compute_advantages(
     return out
 
 
-def is_weights(cur_logps, beh_logps, mode: str, clip_min=None, clip_max=None):
+def split_is_log_ratio(cur_logps, beh_logps, train_beh_logps=None):
+    """把总 IS log 比率拆成两个语义因子（arXiv:2605.12070）。
+
+    总比率 log p_cur − log p_beh 恒等拆为：
+    - discrepancy（训练-推理分布差）= log p_train@beh版本 − log p_beh：
+      同一行为版本下，trainer 侧重算的 old logp 与推理引擎产出的
+      行为 logp 之差，度量数值层 TIM；
+    - staleness（策略过期）= log p_cur − log p_train@beh版本：
+      同一 trainer 侧，当前 policy 与行为版本之差。
+
+    train_beh_logps（段上的 train_token_logps）缺失时返回
+    (total, None, None)：两个因子纠缠、不可分开计量——这正是
+    论文的 missing old logits 问题，此处只命名/留接口，不发明
+    近似算法。返回值均为 detached 张量（或 None）。
+    """
+    total = (cur_logps - beh_logps).detach()
+    if train_beh_logps is None:
+        return total, None, None
+    discrepancy = (train_beh_logps - beh_logps).detach()
+    staleness = (cur_logps - train_beh_logps).detach()
+    return total, discrepancy, staleness
+
+
+def is_weights(
+    cur_logps, beh_logps, mode: str, clip_min=None, clip_max=None, train_beh_logps=None
+):
     """重要性采样权重（返回 detached 张量，与 logps 同形状）。
 
-    cur/beh 为当前 policy 与行为 policy 的逐 token logp。mode：
+    cur/beh 为当前 policy 与行为 policy 的逐 token logp。
+    train_beh_logps 可选（trainer 侧 old logp）：传入时总比率经
+    split_is_log_ratio 拆分后重组，数值与不拆分严格一致——拆分
+    只为分开计量两因子，不改变权重。mode：
     - none：全 1（不校正，on-policy 同步采样时与普通 PG 等价）；
     - token_clip：比率 clamp 到 [clip_min or 0, clip_max or +inf]；
     - token_truncate（TIS）：比率截断到 clip_max（默认 2.0）；
@@ -116,7 +163,7 @@ def is_weights(cur_logps, beh_logps, mode: str, clip_min=None, clip_max=None):
         raise ValueError(f"unknown is_mode {mode!r}, choose from {IS_MODES}")
     if mode == "none":
         return torch.ones_like(cur_logps)
-    log_ratio = (cur_logps - beh_logps).detach()
+    log_ratio, _, _ = split_is_log_ratio(cur_logps, beh_logps, train_beh_logps)
     if mode == "sequence":
         ratio = log_ratio.mean().exp()
         lo = 0.0 if clip_min is None else float(clip_min)
@@ -168,7 +215,9 @@ def async_grpo_loss(
     每条样本：loss_i = -mean_t( w_t · A_i · logp_t )（sequence 模式
     w 为整序标量）；可选 KL：+ beta · mean_t k3(ref, cur)（需 ref_model）。
     stats 含 mean_is_weight / frac_masked / mean_abs_log_ratio，供
-    监控校正强度与陈旧漂移。
+    监控校正强度与陈旧漂移；样本带齐 train_token_logps 时另含
+    mean_abs_is_discrepancy / mean_abs_is_staleness（IS 两因子
+    分开计量，见 split_is_log_ratio），缺失时不报告这两项。
     """
     import torch
 
@@ -176,19 +225,30 @@ def async_grpo_loss(
         raise ValueError("samples 与 advantages 长度不一致")
     pg_terms, kl_terms = [], []
     w_all, lr_all = [], []
+    disc_all, stale_all = [], []  # IS 两因子（仅带 train logp 的样本）
     for s, adv in zip(samples, advantages, strict=True):
         cur = token_logps(model, s.prompt_ids, s.token_ids, device)
         if cur.numel() == 0:
             continue
         beh = torch.tensor(s.token_logps, dtype=torch.float32, device=device)
-        w = is_weights(cur, beh, is_mode, is_clip_min, is_clip_max)
+        train_beh_vals = getattr(s, "train_token_logps", None)
+        train_beh = (
+            None
+            if train_beh_vals is None
+            else torch.tensor(train_beh_vals, dtype=torch.float32, device=device)
+        )
+        w = is_weights(cur, beh, is_mode, is_clip_min, is_clip_max, train_beh)
         if w.dim() == 0:  # sequence 模式：标量权重作用于整序
             pg_terms.append(-(w * adv * cur).mean())
             w_all.append(w.detach().reshape(1))
         else:
             pg_terms.append(-(w * float(adv) * cur).mean())
             w_all.append(w.detach())
-        lr_all.append((cur - beh).detach().abs())
+        total_lr, disc_lr, stale_lr = split_is_log_ratio(cur, beh, train_beh)
+        lr_all.append(total_lr.abs())
+        if disc_lr is not None and stale_lr is not None:
+            disc_all.append(disc_lr.abs())
+            stale_all.append(stale_lr.abs())
         if beta > 0.0 and ref_model is not None:
             with torch.no_grad():
                 lp_ref = token_logps(ref_model, s.prompt_ids, s.token_ids, device)
@@ -207,6 +267,9 @@ def async_grpo_loss(
         "mean_abs_log_ratio": float(lr_cat.mean()),
         "n_samples": len(pg_terms),
     }
+    if disc_all and stale_all:
+        stats["mean_abs_is_discrepancy"] = float(torch.cat(disc_all).mean())
+        stats["mean_abs_is_staleness"] = float(torch.cat(stale_all).mean())
     return loss, stats
 
 
@@ -246,6 +309,7 @@ def run(cfg: StageConfig) -> None:
 
     from mfschat.data.samples.rollout_buffer import RolloutBuffer, TrajectoryStore
     from mfschat.train.async_rollout import (
+        TRAJECTORY_VERSION_MODES,
         HFBackend,
         MockBackend,
         RolloutProducer,
@@ -266,8 +330,14 @@ def run(cfg: StageConfig) -> None:
     max_total = int(ac.get("max_total_tokens", rl_cfg.get("max_completion_length", 512)))
     prompts_per_step = int(ac.get("prompts_per_step", train_cfg.get("batch_size", 4)))
     sync_interval = max(1, int(ac.get("sync_interval", 1)))
-    max_staleness = ac.get("max_staleness", 2)
+    max_staleness = ac.get("max_staleness", DEFAULT_MAX_STALENESS)
     max_staleness = None if max_staleness is None else int(max_staleness)
+    version_mode = str(ac.get("trajectory_version_mode", "strict"))
+    if version_mode not in TRAJECTORY_VERSION_MODES:
+        raise ValueError(
+            f"async.trajectory_version_mode 非法: {version_mode!r}, "
+            f"choose from {TRAJECTORY_VERSION_MODES}"
+        )
     wait_timeout = float(ac.get("wait_timeout", 30.0))
     max_idle = int(ac.get("max_idle_rounds", 3))
     is_mode = str(ac.get("is_mode", "token_truncate"))
@@ -331,6 +401,20 @@ def run(cfg: StageConfig) -> None:
         )
 
     scorer = _make_scorer(rl_cfg)
+
+    # sync 模式的续跑前同步钩子：有 sync_from 的后端（hf/vllm/
+    # sglang）调其已有权重同步入口把当前 policy 同步进 rollout
+    # 侧；mock 无真实权重、无 sync_from，退化为后端计数钩子，
+    # 只证明门控被触发，不假装真同步（见 sync_for_resume 注记）。
+    def _resume_sync_hook(traj) -> None:
+        sync_from = getattr(backend, "sync_from", None)
+        if callable(sync_from):
+            sync_from(policy)
+            return
+        hook = getattr(backend, "sync_for_resume", None)
+        if callable(hook):
+            hook(traj)
+
     buffer = RolloutBuffer(capacity=int(ac.get("buffer_capacity", 8192)))
     store = TrajectoryStore()
     if snapshot_path and _os.path.exists(snapshot_path):
@@ -350,6 +434,8 @@ def run(cfg: StageConfig) -> None:
         temperature=float(rl_cfg.get("temperature", 1.0)) or 1.0,
         top_p=float(rl_cfg.get("top_p", 1.0)),
         max_epochs=None,  # 持续采样，由 trainer 步数决定何时停
+        trajectory_version_mode=version_mode,
+        resume_sync_hook=_resume_sync_hook if version_mode == "sync" else None,
     )
 
     epochs = int(train_cfg["epochs"])
@@ -363,7 +449,8 @@ def run(cfg: StageConfig) -> None:
     producer.start()
     print(
         f"[mfschat][async_grpo] producer 已启动，max_steps={max_steps}，"
-        f"sync_interval={sync_interval}"
+        f"sync_interval={sync_interval}，max_staleness={max_staleness}，"
+        f"trajectory_version_mode={version_mode}"
     )
     idle = 0
     try:
@@ -435,10 +522,12 @@ def run(cfg: StageConfig) -> None:
 
 
 __all__ = [
+    "DEFAULT_MAX_STALENESS",
     "IS_MODES",
     "async_grpo_loss",
     "compute_advantages",
     "is_weights",
     "run",
+    "split_is_log_ratio",
     "token_logps",
 ]

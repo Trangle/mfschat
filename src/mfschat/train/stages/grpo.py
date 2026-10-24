@@ -34,8 +34,9 @@ cfg.extra 参数（-> 默认值）：
     rl.vllm_tensor_parallel_size: int -> 1
     rl.log_completions: bool -> False
     rl.loss_type: grpo | bnpo | dr_grpo | dapo | cispo | sapo | luspo | vespo | gspo
-        -> grpo（gspo 是便捷别名：自动设为 grpo + importance_sampling_level=sequence，
-        即 GSPO 论文配置；luspo 要求 sequence 级别）
+        | grpo_lambda | igrpo -> grpo（gspo 是便捷别名：自动设为 grpo +
+        importance_sampling_level=sequence，即 GSPO 论文配置；luspo 要求 sequence 级别；
+        grpo_lambda / igrpo 是本仓包装：前者 λ 资格迹逐 token 加权优势，后者两阶段自反馈）
     rl.importance_sampling_level: token | sequence -> token
         （sequence = 序列级重要性权重，GSPO 式；luspo 强制 sequence）
     rl.scale_rewards: bool -> True

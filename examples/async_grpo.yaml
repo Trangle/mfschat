@@ -1,6 +1,7 @@
 # 异步 GRPO 示例：完全异步 rollout/training 解耦 + partial rollout
 # 用法：mfschat train --config examples/async_grpo.yaml
-# 说明：producer 后台持续采样（轨迹分段生成、跨 step/跨版本复用），
+# 说明：producer 后台持续采样（轨迹分段生成、跨 step 复用；跨版本
+# 续跑由 trajectory_version_mode 门控，默认 strict 钉死单版本），
 # trainer 按组消费并做 staleness 重要性采样校正。生成后端可插拔：
 # hf（本地模型副本，CPU/单机可冒烟）/ mock（确定性伪生成，管线联调）/
 # vllm / sglang（GPU 引擎后端：已按官方 RL 设计实现，未真机验证）。
@@ -21,7 +22,8 @@ async:
   max_total_tokens: 512     # 单轨迹总长上限（截断计 truncated）
   prompts_per_step: 4       # trainer 每步消费的组数（组 = 同 prompt 的 G 条）
   sync_interval: 1          # 每 N 步把 policy 权重同步给 rollout 后端并递增版本戳
-  max_staleness: 2          # 样本最旧段版本落后超过此值 -> 整组丢弃（计数见日志）
+  max_staleness: 2          # 样本最旧段版本落后超过此值 -> 整组丢弃（计数见日志）；缺省 1，此处显式放宽
+  trajectory_version_mode: strict  # strict（默认，钉死单版本）| sync（续跑前先同步）| allow（跨版本续跑，IS 兜底）
   is_mode: token_truncate   # staleness 校正：none/token_clip/token_truncate/token_mask/sequence
   is_clip_max: 2.0
   beta: 0.0                 # >0 时启用 k3 KL 锚（冻结参考模型）

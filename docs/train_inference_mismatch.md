@@ -57,7 +57,7 @@ system prompt/模板与线上服务模板不一致。
 |---|---|---|
 | GRPO / RLOO（vLLM 采样） | 采样器与训练器精度/内核差异；TRL 的 vLLM IS 校正此前未在配置中暴露，用户无从调整 | **已修复**：`rl.vllm_is_correction / vllm_is_mode / vllm_is_clip_max / vllm_is_clip_min` 已接入（默认 correction=true、mode=sequence_mask）。量化采样建议 mode=token_truncate 并设 clip |
 | GRPO / RLOO（HF 采样） | 同进程同权重，TIM 仅来自 generate 的 KV-cache 路径与采样参数；TRL 以 old logprob 比率处理 | 可接受；采样参数（temperature/top_p/top_k）即策略定义的一部分，`rl.*` 中显式配置，不要与线上服务参数混用而不自知 |
-| 异步 GRPO（async_grpo） | 时间层陈旧的极端形态：rollout 与 trainer 解耦，一条轨迹可跨多个 policy 版本分段生成（partial rollout） | **框架已落地**：每段带 policy 版本戳 + 逐 token 行为 logp；trainer 取批时按最旧段版本 staleness 过滤（`async.max_staleness`），损失用行为 logp 做 IS 校正（`async.is_mode/is_clip_*`，TIS/MIS/序列级谱系）；未完成轨迹存 TrajectoryStore 跨 step 复用。vLLM/SGLang rollout 后端已按 TRL/verl/slime 与两引擎官方 RL 文档的设计实现（token 续写、行为 logp 提取、finish 映射、权重同步钩子），引擎边界以 fake 对象单测覆盖；仍未真机验证（本机无 GPU），当前以 mock/hf 后端在 CPU 冒烟，真机吞吐与权重同步策略不在结论内 |
+| 异步 GRPO（async_grpo） | 时间层陈旧的极端形态：rollout 与 trainer 解耦，partial rollout 下一条轨迹分段生成、段间权重可能已更新 | **框架已落地 + 逻辑收紧（2026-10-24）**：每段带 policy 版本戳 + 逐 token 行为 logp；trainer 取批时按最旧段版本 staleness 过滤（`async.max_staleness`，**默认 1**，显式传 2 仍可用）；轨迹续跑跨版本由 `async.trajectory_version_mode` 门控（默认 strict 钉死单版本，另有 sync/allow，见下方小节）；损失用行为 logp 做 IS 校正（`async.is_mode/is_clip_*`，TIS/MIS/序列级谱系），IS 两因子已拆分命名/计量接口（`split_is_log_ratio`）；未完成轨迹存 TrajectoryStore 跨 step 复用。vLLM/SGLang rollout 后端已按 TRL/verl/slime 与两引擎官方 RL 文档的设计实现（token 续写、行为 logp 提取、finish 映射、权重同步钩子），引擎边界以 fake 对象单测覆盖；仍未真机验证（本机无 GPU），当前以 mock/hf 后端在 CPU 冒烟，真机吞吐与权重同步策略不在结论内 |
 | OPD / MOPD（蒸馏） | 学生 rollout 在训练器内生成，无引擎间 TIM；教师/学生在不同 dtype 时有分布差异 | 注意 `model.dtype` 两侧一致即可 |
 | DPO / RM / KTO（离线） | 行为策略与当前策略的分布差距；负梯度无界问题 | 用 beta 约束 + 参考模型（已有）；数据越旧、偏离越大时优先刷新数据（RLCD/飞轮生成新对）而非加大 epoch |
 | SFT packing | 旧实现把多样本拼成一条序列且 attention_mask 全 1，后样本 attend 前样本（上下文层不一致） | **已修复**：定长块打包 `pack_to_blocks`——样本整体装入 max_length 定长块（填满显存、步长可预测），position_ids 按样本重置，FA2/FA3 按 position_ids 生成 cu_seqlens 走 varlen（注意力 block-diagonal 分组隔离）；样本内多轮 labels 锯齿（非 assistant 段 -100）保留，样本首 token label 置 -100 切断跨界 loss；非 FA 仅 position 隔离并打印告警。PT 的流式 packing 是语料流语义，保留原实现 |
@@ -66,6 +66,31 @@ system prompt/模板与线上服务模板不一致。
 | 量化导出后服务 | INT8/FP8 服务的生成分布与 bf16 训练分布不同，后续若再拿服务日志做训练数据即引入 TIM | 用 tim-probe 先量漂移；回流数据标注生成配置 |
 | MoE 模型 | 采样/训练两侧专家路由不一致（论文 30B 实验同样未做路由重放） | 无现成解；TIM 敏感场景优先 IS 校正 + 更频繁同步 |
 | 投机解码 | 验证式投机解码在数学上保持目标分布 | 无需处理；但草稿/目标任一侧量化仍属数值层 TIM |
+
+### 3.1 异步 GRPO 收紧批（2026-10-24，仅逻辑层，GPU 真机未验证）
+
+依据两篇新证据收紧 async_grpo 的默认值与接口，不改变已验证的
+数值路径：
+
+- **staleness 默认 2 → 1**（`async.max_staleness`）：纯 IS 校正下
+  默认保守；显式传 2 仍可用（向后兼容）。
+- **跨版本续跑三档门控**（`async.trajectory_version_mode`，默认
+  strict）：strict 轨迹钉死单权重版本、版本变了整条丢弃（计数
+  `n_strict_dropped`）；sync 续跑前先过同步门控（有 `sync_from`
+  的后端调其已有同步入口，Mock 等无真实权重的后端走可测计数
+  钩子 `sync_for_resume`，不冒充真同步）；allow 保持旧行为，
+  跨版本续跑靠逐段 IS 兜底。
+- **IS 比语义拆分**（*Missing Old Logits in Asynchronous Agentic
+  RL*，arXiv:2605.12070）：总 IS 应拆"训练-推理分布差"项与
+  "策略过期"项，两项需要 trainer 侧 old logits 才能分开。
+  `split_is_log_ratio` 已做拆分/命名，段上预留
+  `train_token_logps` 字段；带齐该字段的样本在 loss stats 里
+  分开报告 `mean_abs_is_discrepancy` / `mean_abs_is_staleness`，
+  缺失时不报告（两因子纠缠，不做近似发明）。
+- TODO 路线：放宽 staleness 上限（≥2）需引入 GAC 类梯度对齐
+  稳定器（*GAC: Stabilizing Asynchronous RL Training for LLMs
+  via Gradient Alignment Control*，arXiv:2603.01501），只调大
+  默认值不算数；稳定器尚未实现。
 
 ## 4. 测量先行：TIM 探针
 

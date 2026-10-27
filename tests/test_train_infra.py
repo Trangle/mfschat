@@ -373,6 +373,40 @@ def t_tf32_gate():
     assert _tf32_supported((12, 0)) is True  # Blackwell
 
 
+def t_sft_tokenize_batchencoding():
+    # transformers 5.x 的 apply_chat_template 返回 BatchEncoding（dict 形）：
+    # tokenize_sft_example 必须归一成纯 int 列表，不能把 Encoding 塞进样本
+    from mfschat.train.stages._common import tokenize_sft_example
+
+    class DictTok:
+        def apply_chat_template(self, msgs, tokenize=True, add_generation_prompt=False):
+            ids = []
+            for m in msgs:
+                ids += [10, 11] if m["role"] == "user" else [20, 21, 22]
+            return {"input_ids": ids, "attention_mask": [1] * len(ids)}
+
+    msgs = [{"role": "user", "content": "hi"}, {"role": "assistant", "content": "yo"}]
+    ex = tokenize_sft_example(msgs, DictTok(), 128)
+    assert ex is not None
+    assert all(type(x) is int for x in ex["input_ids"]), ex["input_ids"]
+    assert ex["input_ids"] == [10, 11, 20, 21, 22]
+    assert ex["labels"] == [-100, -100, 20, 21, 22]
+
+    class Enc:
+        def __init__(self, ids):
+            self.ids = ids
+
+    class EncTok:
+        def apply_chat_template(self, msgs, tokenize=True, add_generation_prompt=False):
+            ids = []
+            for m in msgs:
+                ids += [10, 11] if m["role"] == "user" else [20, 21, 22]
+            return Enc(ids)
+
+    ex2 = tokenize_sft_example(msgs, EncTok(), 128)
+    assert ex2 is not None and ex2["input_ids"] == [10, 11, 20, 21, 22]
+
+
 # ---------- lora ----------
 
 
@@ -1095,6 +1129,7 @@ TESTS = [
     ("megatron 缺包提示", t_megatron_missing_pkg),
     ("megatron 往返+config 拷贝", t_megatron_roundtrip_config_copy),
     ("tf32 SM 门控", t_tf32_gate),
+    ("sft tokenize BatchEncoding 归一", t_sft_tokenize_batchencoding),
     ("lora 类型归一化", t_lora_ftype_normalize),
     ("lora target 解析", t_lora_target_default_and_list),
     ("chunk_ce 无 torch 提示", t_chunk_ce_no_torch),

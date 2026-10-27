@@ -179,3 +179,9 @@ unsloth LoRA 加载、fa-auto 在 Turing 上正确降级 sdpa、安装与 CLI �
 - 在脚本里直接构造 VllmBackend 时，脚本主体须放在
   `if __name__ == "__main__":` 下（vLLM 0.32 引擎子进程用 spawn 启动）。
 - TRL 1.16 声明支持 vLLM ≤0.31；0.32 的 colocate 兼容性待 tf32 修复后复验。
+- SFT 的 tokenize 在 transformers 5.x 下踩到 apply_chat_template 返回
+  BatchEncoding：直接切片会把 Encoding 本体塞进样本、Dataset.from_list
+  OverflowError；现经 _chat_template_ids 归一成 list[int]（SFT/DS/FSDP
+  三线共用此路径）。慢 tokenizer 返回 list 不受影响，故 CPU 冒烟此前未暴露。
+- 复验（同日 v4）：megatron 往返 max_abs_diff=0.0、async VllmBackend 分段
+  生成（8 token、logp 对齐）、GRPO+vLLM colocate 全程训练并保存，均 PASS。

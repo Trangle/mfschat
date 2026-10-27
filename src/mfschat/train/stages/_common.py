@@ -243,6 +243,24 @@ def render_chat(msg_dicts: list[dict], tokenizer=None, add_generation_prompt: bo
 
 
 # ---------------------------------------------------------------- SFT tokenize（含 labels mask）
+def _chat_template_ids(tokenizer, msg_dicts: list[dict]) -> list[int]:
+    """apply_chat_template(tokenize=True) 归一化成 list[int]。
+
+    transformers 5.x 返回 BatchEncoding（dict 形，["input_ids"] 才是
+    list[int]）；直接当序列切片会把 tokenizers.Encoding 本体塞进样本，
+    Dataset.from_list 时 Arrow 转换 OverflowError（2026-10-27 Colab
+    真机实测：SFT/DeepSpeed/FSDP 三线同因失败）。旧版返回 list[int] 原样通过。
+    """
+    out = tokenizer.apply_chat_template(msg_dicts, tokenize=True, add_generation_prompt=False)
+    if isinstance(out, dict):
+        out = out["input_ids"]
+    if hasattr(out, "ids"):  # tokenizers.Encoding 本体
+        out = out.ids
+    if out and hasattr(out[0], "ids"):  # list[Encoding]
+        out = out[0].ids
+    return [int(x) for x in out]
+
+
 def tokenize_sft_example(msg_dicts: list[dict], tokenizer, max_length: int) -> dict | None:
     """tokenize 单条多轮对话；非 assistant token 的 labels 置 -100.
 
@@ -253,16 +271,8 @@ def tokenize_sft_example(msg_dicts: list[dict], tokenizer, max_length: int) -> d
     labels: list[int] = []
     try:
         for i, m in enumerate(msg_dicts):
-            cur = tokenizer.apply_chat_template(
-                msg_dicts[: i + 1], tokenize=True, add_generation_prompt=False
-            )
-            prev = (
-                tokenizer.apply_chat_template(
-                    msg_dicts[:i], tokenize=True, add_generation_prompt=False
-                )
-                if i
-                else []
-            )
+            cur = _chat_template_ids(tokenizer, msg_dicts[: i + 1])
+            prev = _chat_template_ids(tokenizer, msg_dicts[:i]) if i else []
             chunk = cur[len(prev) :]
             if not chunk:
                 continue

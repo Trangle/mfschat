@@ -402,6 +402,21 @@ _CARD_ALIAS: dict[str, str] = {
 }
 
 
+def _tf32_supported(_capability=None) -> bool:
+    """TF32 matmul 需要 Ampere+（SM>=8）；Turing（T4）等老卡上开启会被
+    TrainingArguments 拒绝。_capability 供测试注入（major, minor）。"""
+    import torch
+
+    if _capability is None:
+        if not torch.cuda.is_available():
+            return False
+        try:
+            _capability = torch.cuda.get_device_capability(0)
+        except Exception:
+            return False
+    return int(_capability[0]) >= 8
+
+
 def _arch_from_capability(major: int) -> str:
     if major >= 10:
         return "blackwell"
@@ -968,8 +983,9 @@ def build_training_args(cfg, train_cfg: dict, **overrides):
             {"use_reentrant": False} if train_cfg.get("gradient_checkpointing") else None
         ),
         torch_compile=train_cfg.get("torch_compile", False),
-        # tf32 仅 CUDA(Ampere+) 有效；CPU 上 TrainingArguments 会直接拒绝
-        tf32=bool(train_cfg.get("tf32", True)) and torch.cuda.is_available(),
+        # tf32 仅 Ampere+（SM>=8）有效：Turing 等老卡上 TrainingArguments 会
+        # 直接抛 ValueError（2026-10-27 Colab T4 真机实测：SFT/DS/FSDP/GRPO 同因失败）
+        tf32=bool(train_cfg.get("tf32", True)) and _tf32_supported(),
         max_steps=train_cfg.get("max_steps", -1),
         dataloader_num_workers=int(num_workers),
         dataloader_pin_memory=train_cfg.get("dataloader_pin_memory", True),

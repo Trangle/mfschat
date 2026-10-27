@@ -371,9 +371,18 @@ def megatron_to_hf(
     hf_ckpt_dir: str,
     parallel: ParallelArgs,
     model_family: str = "llama",
+    config_source: str | None = None,
 ) -> str:
-    """Megatron TP 分片 ckpt -> HF safetensors（hf_to_megatron 的逆操作）."""
+    """Megatron TP 分片 ckpt -> HF safetensors（hf_to_megatron 的逆操作）。
+
+    分片文件只含权重（{"model": ...}），不携带 HF config：不给
+    config_source 时输出是仅权重的目录，**不能**直接 from_pretrained
+    （transformers 会按默认大配置加载、内存爆掉；2026-10-27 Colab 真机
+    实测 OOM）。给 config_source（原始 HF 目录或其 config.json 路径）时
+    会把 config.json / generation_config.json 一并拷入，输出即可直接加载。
+    """
     import os
+    import shutil
 
     import torch
     from safetensors.torch import save_file
@@ -391,5 +400,11 @@ def megatron_to_hf(
     hf_state = merge_megatron_ranks(rank_states, model_family)
     os.makedirs(hf_ckpt_dir, exist_ok=True)
     save_file(hf_state, os.path.join(hf_ckpt_dir, "model.safetensors"))
+    if config_source:
+        src_dir = config_source if os.path.isdir(config_source) else os.path.dirname(config_source)
+        for fname in ("config.json", "generation_config.json"):
+            src = os.path.join(src_dir, fname)
+            if os.path.exists(src):
+                shutil.copyfile(src, os.path.join(hf_ckpt_dir, fname))
     print(f"[mfschat][megatron] {tp_size} 个分片 -> {len(hf_state)} 个 HF 张量，写入 {hf_ckpt_dir}")
     return hf_ckpt_dir

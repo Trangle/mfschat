@@ -317,6 +317,62 @@ def t_megatron_missing_pkg():
         raise AssertionError("缺目录时应抛 ValueError")
 
 
+def t_megatron_roundtrip_config_copy():
+    # 往返 + config_source：输出目录应带 config.json 且数值精确一致
+    try:
+        import safetensors  # noqa: F401
+        import torch
+        from safetensors.torch import load_file, save_file
+    except ImportError:
+        return "skip"
+    import json
+    import os
+    import tempfile
+
+    from mfschat.train.parallel.megatron import megatron_to_hf
+
+    with tempfile.TemporaryDirectory() as td:
+        hf_dir, mg_dir, back_dir = (os.path.join(td, d) for d in ("hf", "mg", "back"))
+        os.makedirs(hf_dir)
+        # 最小 GQA 权重集（1 层，heads=4，kv=2，hidden=64）
+        sd = {}
+        sd["model.embed_tokens.weight"] = torch.randn(128, 64)
+        for name, shape in [
+            ("self_attn.q_proj.weight", (64, 64)),
+            ("self_attn.k_proj.weight", (32, 64)),
+            ("self_attn.v_proj.weight", (32, 64)),
+            ("self_attn.o_proj.weight", (64, 64)),
+            ("mlp.gate_proj.weight", (128, 64)),
+            ("mlp.up_proj.weight", (128, 64)),
+            ("mlp.down_proj.weight", (64, 128)),
+            ("input_layernorm.weight", (64,)),
+            ("post_attention_layernorm.weight", (64,)),
+        ]:
+            sd[f"model.layers.0.{name}"] = torch.randn(*shape)
+        sd["model.norm.weight"] = torch.randn(64)
+        sd["lm_head.weight"] = torch.randn(128, 64)
+        save_file(sd, os.path.join(hf_dir, "model.safetensors"))
+        with open(os.path.join(hf_dir, "config.json"), "w") as f:
+            json.dump({"architectures": ["LlamaForCausalLM"], "hidden_size": 64}, f)
+        par = ParallelArgs(backend="megatron", tp_size=2)
+        hf_to_megatron(hf_dir, mg_dir, par, model_family="llama")
+        megatron_to_hf(mg_dir, back_dir, par, model_family="llama", config_source=hf_dir)
+        assert os.path.exists(os.path.join(back_dir, "config.json")), "config.json 应被拷入"
+        back = load_file(os.path.join(back_dir, "model.safetensors"))
+        assert set(back) == set(sd)
+        for k in sd:
+            assert torch.equal(back[k], sd[k]), f"往返不一致: {k}"
+
+
+def t_tf32_gate():
+    from mfschat.train.stages._common import _tf32_supported
+
+    assert _tf32_supported((7, 5)) is False  # T4 Turing
+    assert _tf32_supported((8, 0)) is True  # A100 Ampere
+    assert _tf32_supported((9, 0)) is True  # H100 Hopper
+    assert _tf32_supported((12, 0)) is True  # Blackwell
+
+
 # ---------- lora ----------
 
 
@@ -1037,6 +1093,8 @@ TESTS = [
     ("TreeOPSD 轮级信用回溯", t_treeopsd_nodes),
     ("PPO GAE", t_ppo_gae),
     ("megatron 缺包提示", t_megatron_missing_pkg),
+    ("megatron 往返+config 拷贝", t_megatron_roundtrip_config_copy),
+    ("tf32 SM 门控", t_tf32_gate),
     ("lora 类型归一化", t_lora_ftype_normalize),
     ("lora target 解析", t_lora_target_default_and_list),
     ("chunk_ce 无 torch 提示", t_chunk_ce_no_torch),

@@ -159,3 +159,23 @@ mfschat export gguf -m <dir> -o model.gguf --quant q8_0
 
 AWQ/GPTQ 接口对 autoawq 0.2.9 / gptqmodel 7.6.0 实测修正过
 （quantize 第一个参数是 tokenizer；gptqmodel 用 calibration= 而非 dataset=）。
+
+## 10. 真机验证记录（2026-10-27，Colab T4 / SM7.5）
+
+环境：torch 2.11~2.13、transformers 5.19/5.20、trl 1.16、deepspeed 0.19.8、vllm 0.32。
+
+已真机验通：vLLM 引擎对话（serve 门面）、Qwen2-VL 多模态 forward、
+unsloth LoRA 加载、fa-auto 在 Turing 上正确降级 sdpa、安装与 CLI 子进程导入。
+
+真机挖出的两个 bug（已修）：
+- tf32 此前只按 CUDA 是否可用开启，Turing（SM<8）上被 TrainingArguments
+  拒绝（SFT/DeepSpeed/FSDP/GRPO 同因失败）；现按 SM>=8 门控（_tf32_supported）。
+- megatron_to_hf 只写权重不带 config，裸目录 from_pretrained 会按默认大
+  配置加载导致 OOM；现可传 config_source 拷入 config.json。
+
+环境注意：
+- Colab 预装 torchao 0.10 与 peft（要求 >0.16）冲突，导入 peft 即炸；
+  先 `pip install -U torchao`。
+- 在脚本里直接构造 VllmBackend 时，脚本主体须放在
+  `if __name__ == "__main__":` 下（vLLM 0.32 引擎子进程用 spawn 启动）。
+- TRL 1.16 声明支持 vLLM ≤0.31；0.32 的 colocate 兼容性待 tf32 修复后复验。

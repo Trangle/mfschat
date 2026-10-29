@@ -84,7 +84,7 @@ def t_args_defaults():
     d = DataArgs()
     assert d.max_length == 4096 and d.packing is False
     lo = LoraArgs()
-    assert lo.finetuning_type == "lora" and lo.lora_rank == 8 and lo.lora_alpha == 16
+    assert lo.finetuning_type == "full" and lo.lora_rank == 8 and lo.lora_alpha == 16
     t = TrainArgs()
     assert t.lr == 2e-4 and t.grad_accum == 8 and t.output_dir == "outputs"
     r = RLArgs()
@@ -510,7 +510,26 @@ def t_build_stage_config():
     assert sc.output_dir == "outputs/grpo"
     assert sc.extra["rl"].num_generations == 16
     assert sc.extra["parallel"].zero_stage == 3
-    assert sc.extra["lora"].finetuning_type == "lora"  # 缺省段走默认值
+    assert sc.extra["lora"].finetuning_type == "full"  # 缺省段走默认值（全参，LoRA 须显式指定）
+
+
+def t_no_lora_section_means_full_ft():
+    """回归：yaml 不写 lora 段时必须是全参（旧默认 lora 会静默挂 adapter，
+    产物只有 adapter 文件、无 config.json，下游量化/部署读不到 model_type）。"""
+    from mfschat.train.runner import build_stage_config
+    from mfschat.train.stages._common import maybe_apply_lora, section
+
+    sc = build_stage_config(
+        {
+            "stage": "sft",
+            "model": {"model_name_or_path": "m"},
+            "data": {"data_files": ["a.jsonl"]},
+            "train": {},
+        }
+    )
+    assert section(sc, "lora")["finetuning_type"] == "full"
+    sentinel = object()
+    assert maybe_apply_lora(sentinel, sc) is sentinel  # 全参路径原样返回，不碰 peft
 
 
 def t_load_yaml_missing():
@@ -1137,6 +1156,7 @@ TESTS = [
     ("runner CLI 解析", t_cli_parse),
     ("runner apply_overrides", t_apply_overrides),
     ("runner build_stage_config", t_build_stage_config),
+    ("no lora section -> full ft", t_no_lora_section_means_full_ft),
     ("runner 缺失 yaml 报错", t_load_yaml_missing),
     ("runner yaml 回环", t_load_yaml_roundtrip),
 ]

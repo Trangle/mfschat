@@ -185,3 +185,11 @@ unsloth LoRA 加载、fa-auto 在 Turing 上正确降级 sdpa、安装与 CLI �
   三线共用此路径）。慢 tokenizer 返回 list 不受影响，故 CPU 冒烟此前未暴露。
 - 复验（同日 v4）：megatron 往返 max_abs_diff=0.0、async VllmBackend 分段
   生成（8 token、logp 对齐）、GRPO+vLLM colocate 全程训练并保存，均 PASS。
+- 2026-10-29 v5 补跑（限额恢复后）：SFT、DeepSpeed ZeRO-2 单卡、FSDP2
+  单卡 PASS（总账 13/14）。AWQ 导出失败并挖出第三个真 bug：LoraArgs 的
+  finetuning_type 默认值为 "lora"，yaml 不写 lora 段时会静默挂 adapter，
+  训练产物只有 adapter 文件、无 config.json/权重，autoawq 读不到
+  model_type 直接拒绝（此前的 SFT/DS/FSDP 真机跑实际都是 LoRA 形态，
+  训练链本身验通不变）。已改默认值为 "full"（LoRA 须显式指定，与全部
+  examples 的写法一致），并加回归测试；本地全参 SFT 产物已含 config.json
+  （model_type=qwen2）且 AutoConfig 可读。AWQ 待修复推送后单独复验。

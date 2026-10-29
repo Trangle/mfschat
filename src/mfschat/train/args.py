@@ -59,7 +59,7 @@ class DataArgs:
 class LoraArgs:
     """LoRA 系列微调参数。"""
 
-    finetuning_type: str = "lora"  # lora/qlora/dora/rslora/pissa/ia3/prompt/prefix/freeze/full
+    finetuning_type: str = "full"  # 缺省全参；lora/qlora/dora 等须显式指定
     lora_rank: int = 8  # r
     lora_alpha: int = 16  # alpha，一般取 2*r
     lora_dropout: float = 0.05

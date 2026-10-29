@@ -215,3 +215,6 @@ unsloth LoRA 加载、fa-auto 在 Turing 上正确降级 sdpa、安装与 CLI �
   的 log 空间 JSD、RLCD readout 为奖励值不回传，均未动。性质测试覆盖
   collapse 例（loss=3.046e-8、梯度和=0）、软目标等值零梯度与中等 logit
   下与标准 CE 的梯度等价。
+- 2026-10-29 终验 v8（5/5 PASS）：AMP 配方日志确认生效，SFT train_loss
+  6.486，产物权重扫描 nan_total=0 / inf_total=0（硬门），其 AWQ 导出
+  PASS——SFT→AWQ 全链闭环。至此 14 项真机验证全部以真实产物口径通过。

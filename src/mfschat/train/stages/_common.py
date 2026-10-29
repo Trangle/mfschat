@@ -928,6 +928,19 @@ def train_with_resume(trainer, cfg, train_cfg: dict):
     return trainer.train()
 
 
+def _amp_flags(dtype_str: str, cuda: bool, has_ds: bool, backend: str) -> tuple[bool, bool]:
+    """由模型 dtype 推导 TrainingArguments 的 (bf16, fp16) AMP 开关。
+
+    权重已按 dtype 加载：bf16 无 scaler，AMP 开着无冲突；fp16 的 AMP 带
+    GradScaler，会对 fp16 梯度 unscale 直接报错（Attempting to unscale FP16
+    gradients），故纯 Trainer 路径关掉（纯 fp16 训练）。DeepSpeed/FSDP2 有
+    各自的精度管理，不受此影响，保持原行为。
+    """
+    use_bf16 = dtype_str == "bfloat16" and cuda
+    use_fp16 = dtype_str == "float16" and cuda and (has_ds or backend == "fsdp2")
+    return use_bf16, use_fp16
+
+
 def build_training_args(cfg, train_cfg: dict, **overrides):
     """构造 transformers.TrainingArguments（签名过滤，版本兼容）。"""
     import torch
@@ -935,11 +948,14 @@ def build_training_args(cfg, train_cfg: dict, **overrides):
 
     model_cfg = section(cfg, "model")
     dtype_str = model_cfg.get("dtype", "bfloat16")
-    use_bf16 = dtype_str == "bfloat16" and torch.cuda.is_available()
-    use_fp16 = dtype_str == "float16" and torch.cuda.is_available()
     parallel_cfg = section(cfg, "parallel")
     backend = parallel_cfg.get("backend", "deepspeed")
     ds_config = build_ds_config(parallel_cfg, dtype_str, train_cfg)
+    use_bf16, use_fp16 = _amp_flags(
+        dtype_str, torch.cuda.is_available(), bool(ds_config), backend
+    )
+    if dtype_str == "float16" and torch.cuda.is_available() and not use_fp16:
+        print("[mfschat] dtype=float16：权重即 fp16，关闭 AMP GradScaler（纯 fp16 训练）")
     if ds_config and not torch.cuda.is_available():
         raise RuntimeError(
             "DeepSpeed ZeRO 需要 GPU，当前无 CUDA；"

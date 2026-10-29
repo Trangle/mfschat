@@ -532,6 +532,19 @@ def t_no_lora_section_means_full_ft():
     assert maybe_apply_lora(sentinel, sc) is sentinel  # 全参路径原样返回，不碰 peft
 
 
+def t_amp_flags_fp16_scaler_conflict():
+    """回归：fp16 权重 + 纯 Trainer 不能开 AMP fp16（GradScaler unscale FP16 梯度报错，
+    2026-10-29 Colab 全参 SFT 实测）；DS/FSDP2 自有精度管理保持原行为。"""
+    from mfschat.train.stages._common import _amp_flags
+
+    assert _amp_flags("float16", True, False, "none") == (False, False)
+    assert _amp_flags("float16", True, True, "deepspeed") == (False, True)
+    assert _amp_flags("float16", True, False, "fsdp2") == (False, True)
+    assert _amp_flags("bfloat16", True, False, "none") == (True, False)
+    assert _amp_flags("float16", False, False, "none") == (False, False)
+    assert _amp_flags("float32", True, False, "none") == (False, False)
+
+
 def t_load_yaml_missing():
     try:
         load_yaml_config("/tmp/no_such_mfschat.yaml")
@@ -1157,6 +1170,7 @@ TESTS = [
     ("runner apply_overrides", t_apply_overrides),
     ("runner build_stage_config", t_build_stage_config),
     ("no lora section -> full ft", t_no_lora_section_means_full_ft),
+    ("amp flags fp16 scaler conflict", t_amp_flags_fp16_scaler_conflict),
     ("runner 缺失 yaml 报错", t_load_yaml_missing),
     ("runner yaml 回环", t_load_yaml_roundtrip),
 ]

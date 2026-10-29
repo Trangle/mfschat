@@ -40,6 +40,7 @@ from ._common import (
     load_samples,
     load_tokenizer,
     load_vlm,
+    make_stable_ce_trainer,
     maybe_apply_lora,
     maybe_muon_optimizers,
     msgs_to_dicts,
@@ -247,7 +248,7 @@ def _add_video_features(batch: dict, features: list[dict], processor) -> None:
 @register_stage("sft")
 def run(cfg: StageConfig) -> None:
     from datasets import Dataset
-    from transformers import DataCollatorForLanguageModeling, Trainer
+    from transformers import DataCollatorForLanguageModeling
 
     data_cfg = section(cfg, "data")
     model_cfg = section(cfg, "model")
@@ -298,7 +299,10 @@ def run(cfg: StageConfig) -> None:
     if is_mm:
         model = load_vlm(cfg.model_name_or_path, model_cfg)
     else:
-        model = load_causal_lm(cfg.model_name_or_path, model_cfg, section(cfg, "parallel"))
+        model = load_causal_lm(
+            cfg.model_name_or_path, model_cfg, section(cfg, "parallel"),
+            cfg=cfg, train_cfg=train_cfg,
+        )
     model = maybe_apply_lora(model, cfg)
 
     args = build_training_args(cfg, train_cfg)
@@ -310,7 +314,7 @@ def run(cfg: StageConfig) -> None:
         collator = default_data_collator  # 块已定长，堆叠并透传 position_ids
     else:
         collator = DataCollatorForLanguageModeling(tokenizer, mlm=False)
-    trainer = Trainer(
+    trainer = make_stable_ce_trainer(
         model=model,
         args=args,
         train_dataset=Dataset.from_list(examples),

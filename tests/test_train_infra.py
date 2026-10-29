@@ -545,6 +545,64 @@ def t_amp_flags_fp16_scaler_conflict():
     assert _amp_flags("float32", True, False, "none") == (False, False)
 
 
+def t_train_precision_amp_recipe():
+    """全参 + fp16 + 纯 Trainer 必须提升为 fp32 主权重 + AMP fp16
+    （纯 fp16 无 loss scaling 的 AdamW 实测发散出全 NaN 权重）。"""
+    from mfschat.train.runner import build_stage_config
+    from mfschat.train.stages._common import train_precision
+
+    def prec(**kw):
+        cfg = {
+            "stage": "sft",
+            "model": {"model_name_or_path": "m", "dtype": kw.get("dtype", "float16")},
+            "data": {"data_files": ["a.jsonl"]},
+            "train": {},
+            "parallel": {"backend": kw.get("backend", "none")},
+        }
+        if "lora" in kw:
+            cfg["lora"] = kw["lora"]
+        sc = build_stage_config(cfg)
+        return train_precision(sc, {})
+
+    assert prec() == ("float32", True)  # 缺省全参 + fp16 + none
+    assert prec(lora={"finetuning_type": "lora"}) == ("float16", False)
+    assert prec(backend="deepspeed") == ("float16", False)
+    assert prec(backend="fsdp2") == ("float16", False)
+    assert prec(dtype="bfloat16") == ("bfloat16", False)
+
+
+def t_stable_losses_softmax_fix():
+    """arXiv:2610.31642 两 bug 的修正版性质（torch 2.14 标准实现仍中招）：
+    collapse 例 loss/梯度不被舍入为 0 且梯度和为零；软目标 z_S==z_T 梯度恰为 0；
+    中等 logit 下与标准 CE 等价。"""
+    import torch
+    import torch.nn.functional as F
+
+    from mfschat.train.stable_losses import (
+        stable_cross_entropy,
+        stable_soft_target_cross_entropy,
+    )
+
+    z = torch.tensor([[9.0, -9.0, -9.0]], requires_grad=True)
+    loss = stable_cross_entropy(z, torch.tensor([0]))
+    loss.backward()
+    assert abs(loss.item() - 3.046e-8) < 1e-9, loss.item()
+    g = z.grad[0]
+    assert abs(g[0].item() + 3.046e-8) < 1e-9 and abs(g.sum().item()) < 1e-12, g
+
+    torch.manual_seed(0)
+    zm = torch.randn(4, 50, requires_grad=True)
+    tm = torch.tensor([3, 10, 49, 0])
+    ref = F.cross_entropy(zm, tm)
+    got = stable_cross_entropy(zm.detach().requires_grad_(True), tm)
+    assert abs(ref.item() - got.item()) < 1e-6
+
+    zt = torch.tensor([2.0, 1.0, 0.0])
+    zs = zt.clone().requires_grad_(True)
+    stable_soft_target_cross_entropy(zs, zt).backward()
+    assert torch.equal(zs.grad, torch.zeros(3)), zs.grad  # 标准实现此处 ~6e-8 不为零
+
+
 def t_load_yaml_missing():
     try:
         load_yaml_config("/tmp/no_such_mfschat.yaml")
@@ -1171,6 +1229,8 @@ TESTS = [
     ("runner build_stage_config", t_build_stage_config),
     ("no lora section -> full ft", t_no_lora_section_means_full_ft),
     ("amp flags fp16 scaler conflict", t_amp_flags_fp16_scaler_conflict),
+    ("train precision amp recipe", t_train_precision_amp_recipe),
+    ("stable losses softmax fix", t_stable_losses_softmax_fix),
     ("runner 缺失 yaml 报错", t_load_yaml_missing),
     ("runner yaml 回环", t_load_yaml_roundtrip),
 ]

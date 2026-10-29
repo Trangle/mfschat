@@ -524,7 +524,13 @@ def load_tokenizer(model_id: str, model_cfg: dict):
     return tok
 
 
-def load_causal_lm(model_id: str, model_cfg: dict, parallel_cfg: dict | None = None):
+def load_causal_lm(
+    model_id: str,
+    model_cfg: dict,
+    parallel_cfg: dict | None = None,
+    cfg=None,
+    train_cfg: dict | None = None,
+):
     """加载 causal LM；attn_implementation 自动降级：指定值 -> sdpa -> eager.
 
      parallel_cfg.ulysses_sp_size > 1 时，先注册 DeepSpeed Ulysses attention
@@ -544,6 +550,11 @@ def load_causal_lm(model_id: str, model_cfg: dict, parallel_cfg: dict | None = N
             micro_batch_size=model_cfg.get("micro_batch_size", 1),
             attn_implementation="sdpa",
         )
+
+    if cfg is not None:
+        load_dtype, _ = train_precision(cfg, train_cfg or {})
+        if load_dtype != model_cfg.get("dtype", "bfloat16"):
+            model_cfg = {**model_cfg, "dtype": load_dtype}
 
     dtype = _resolve_dtype(model_cfg.get("dtype", "bfloat16"))
     attn_raw = model_cfg.get("attn_implementation", "auto")
@@ -941,6 +952,58 @@ def _amp_flags(dtype_str: str, cuda: bool, has_ds: bool, backend: str) -> tuple[
     return use_bf16, use_fp16
 
 
+def train_precision(cfg, train_cfg: dict) -> tuple[str, bool]:
+    """解析训练精度配方 -> (load_dtype, amp_fp16)。
+
+    全参 + float16 + 纯 Trainer（无 DeepSpeed/FSDP2）：纯 fp16 无 loss
+    scaling 的 AdamW 会发散出全 NaN 权重（2026-10-29 Colab 实测，扫描
+    4.94 亿 NaN），标准配方是 fp32 主权重 + AMP fp16，故加载 dtype 提升
+    为 float32 并要求 TrainingArguments 开 fp16。其余情况按 yaml 原样。
+    """
+    model_cfg = section(cfg, "model")
+    dtype_str = model_cfg.get("dtype", "bfloat16")
+    if dtype_str != "float16":
+        return dtype_str, False
+    if section(cfg, "lora").get("finetuning_type", "full") != "full":
+        return dtype_str, False
+    parallel_cfg = section(cfg, "parallel")
+    if parallel_cfg.get("backend", "deepspeed") == "fsdp2":
+        return dtype_str, False
+    if build_ds_config(parallel_cfg, dtype_str, train_cfg):
+        return dtype_str, False
+    return "float32", True
+
+
+def make_stable_ce_trainer(**kwargs):
+    """用 stable_cross_entropy（arXiv:2610.31642）替代 HF 内置 CE 的 Trainer。
+
+    标准 CE 在目标 logit 领先 >~17（fp32）时 loss 与目标梯度被舍入为 0
+    （Softmax Collapse）；这里对 logits 做 shift 后逐 token 用 margin 形式
+    计算，梯度和恒为零。labels 缺失时回退内置实现。
+    """
+    from transformers import Trainer
+
+    from mfschat.train.stable_losses import stable_cross_entropy
+
+    class _StableCETrainer(Trainer):
+        def compute_loss(self, model, inputs, return_outputs=False, num_items_in_batch=None, **_kw):
+            labels = inputs.get("labels")
+            if labels is None:
+                return super().compute_loss(
+                    model, inputs, return_outputs=return_outputs,
+                    num_items_in_batch=num_items_in_batch,
+                )
+            fwd = {k: v for k, v in inputs.items() if k != "labels"}
+            outputs = model(**fwd)
+            logits = outputs.logits.float()
+            loss = stable_cross_entropy(
+                logits[:, :-1, :], labels[:, 1:], num_items=num_items_in_batch
+            )
+            return (loss, outputs) if return_outputs else loss
+
+    return _StableCETrainer(**kwargs)
+
+
 def build_training_args(cfg, train_cfg: dict, **overrides):
     """构造 transformers.TrainingArguments（签名过滤，版本兼容）。"""
     import torch
@@ -954,8 +1017,12 @@ def build_training_args(cfg, train_cfg: dict, **overrides):
     use_bf16, use_fp16 = _amp_flags(
         dtype_str, torch.cuda.is_available(), bool(ds_config), backend
     )
-    if dtype_str == "float16" and torch.cuda.is_available() and not use_fp16:
-        print("[mfschat] dtype=float16：权重即 fp16，关闭 AMP GradScaler（纯 fp16 训练）")
+    _, amp_fp16 = train_precision(cfg, train_cfg)
+    if amp_fp16 and torch.cuda.is_available():
+        use_fp16 = True
+        print("[mfschat] 全参 fp16：fp32 主权重 + AMP fp16（纯 fp16 无 loss scaling 会发散）")
+    elif dtype_str == "float16" and torch.cuda.is_available() and not use_fp16:
+        print("[mfschat] dtype=float16：AMP GradScaler 关闭（LoRA/冻结路径可训梯度为 fp32）")
     if ds_config and not torch.cuda.is_available():
         raise RuntimeError(
             "DeepSpeed ZeRO 需要 GPU，当前无 CUDA；"

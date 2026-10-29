@@ -18,6 +18,7 @@ from ._common import (
     load_causal_lm,
     load_samples,
     load_tokenizer,
+    make_stable_ce_trainer,
     maybe_apply_lora,
     pack_tokenized,
     section,
@@ -42,7 +43,7 @@ def _tokenize_pretrain(samples, tokenizer, max_length: int) -> list[dict]:
 @register_stage("pt")
 def run(cfg: StageConfig) -> None:
     from datasets import Dataset
-    from transformers import DataCollatorForLanguageModeling, Trainer
+    from transformers import DataCollatorForLanguageModeling
 
     data_cfg = section(cfg, "data")
     model_cfg = section(cfg, "model")
@@ -62,11 +63,14 @@ def run(cfg: StageConfig) -> None:
     n_tok = sum(len(e["input_ids"]) for e in examples)
     print(f"[mfschat][pt] 块数: {len(examples)}，token 总数: {n_tok}")
 
-    model = load_causal_lm(cfg.model_name_or_path, model_cfg, section(cfg, "parallel"))
+    model = load_causal_lm(
+        cfg.model_name_or_path, model_cfg, section(cfg, "parallel"),
+        cfg=cfg, train_cfg=train_cfg,
+    )
     model = maybe_apply_lora(model, cfg)
 
     args = build_training_args(cfg, train_cfg)
-    trainer = Trainer(
+    trainer = make_stable_ce_trainer(
         model=model,
         args=args,
         train_dataset=Dataset.from_list(examples),

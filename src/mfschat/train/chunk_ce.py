@@ -47,7 +47,6 @@ def chunked_cross_entropy(
     """
     try:
         import torch
-        import torch.nn.functional as F
     except ImportError as e:
         raise ImportError("chunked_cross_entropy 需要 torch：pip install torch") from e
 
@@ -65,7 +64,10 @@ def chunked_cross_entropy(
         e = min(s + chunk_size, total)
         logits = logits_fn(s, e)  # [e-s, V]，用完即释放
         chunk_labels = flat[s:e]
-        loss_sum = loss_sum + F.cross_entropy(
+        # stable_cross_entropy：标准 CE 的 Softmax Collapse 修正（arXiv:2610.31642）
+        from mfschat.train.stable_losses import stable_cross_entropy
+
+        loss_sum = loss_sum + stable_cross_entropy(
             logits, chunk_labels, ignore_index=ignore_index, reduction="sum"
         )
         denom += int((chunk_labels != ignore_index).sum())

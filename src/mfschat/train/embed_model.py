@@ -43,7 +43,6 @@ def info_nce_loss(q, p, n=None, temperature: float = 0.05, n_mask=None):
     logits = [q·p^T / τ | q·n / τ]，目标恒为对角位置 arange(B)。
     """
     import torch
-    import torch.nn.functional as F
 
     if temperature <= 0:
         raise ValueError("temperature 必须为正")
@@ -54,7 +53,9 @@ def info_nce_loss(q, p, n=None, temperature: float = 0.05, n_mask=None):
             hard = hard.masked_fill(n_mask.to(hard.device) <= 0, float("-inf"))
         logits = torch.cat([logits, hard], dim=1)
     targets = torch.arange(q.size(0), device=q.device)
-    return F.cross_entropy(logits, targets)
+    from mfschat.train.stable_losses import stable_cross_entropy
+
+    return stable_cross_entropy(logits, targets)
 
 
 def matryoshka_info_nce(q, p, n=None, temperature: float = 0.05, dims=(64, 128, 256), n_mask=None):

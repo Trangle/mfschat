@@ -193,3 +193,25 @@ unsloth LoRA 加载、fa-auto 在 Turing 上正确降级 sdpa、安装与 CLI �
   训练链本身验通不变）。已改默认值为 "full"（LoRA 须显式指定，与全部
   examples 的写法一致），并加回归测试；本地全参 SFT 产物已含 config.json
   （model_type=qwen2）且 AutoConfig 可读。AWQ 待修复推送后单独复验。
+- 2026-10-29 AWQ 复验三轮（修复已推 72254624 / f7244965）：第一轮全参
+  SFT 暴露 fp16 权重 + AMP GradScaler 冲突（unscale FP16 gradients）——
+  LoRA 时代被 fp32 的 adapter 梯度掩盖；已修：纯 Trainer 路径关 AMP fp16
+  （_amp_flags，DS/FSDP2 自有精度管理不变）。第二轮 SFT 跑通但 AWQ 在
+  量化第一层触发 NaN 断言。第三轮隔离复验定性：基座 Qwen2.5-0.5B 的
+  AWQ 导出 24/24 PASS（导出路径验通，14/14 齐）；而 SFT 产物权重扫描
+  nan_total=494,032,768（embed/layernorm/MLP 整张量皆 NaN）——纯 fp16
+  无 loss scaling 的全参 AdamW 已发散，train_loss 4.062 只是日志假象，
+  此前两轮的 SFT "PASS"（仅查 rc 与目录）为空心通过。已修：train_precision
+  配方——全参 + fp16 + 纯 Trainer 时权重按 fp32 加载 + AMP fp16（sft/pt
+  两 stage 接入），回归测试与本地冒烟（产物 NaN=0）通过，待 Colab 复验
+  （以权重扫描 NaN=0 为通过线）。
+- Softmax 数值强化（2026-10-29，arXiv:2610.31642 Barron et al.）：标准
+  softmax/CE 有 Softmax Collapse（目标 logit 领先 >~17 时 loss 与目标
+  梯度舍入为 0、梯度和不为零）与 Softmax Cancellation（蒸馏时学生=教师
+  梯度仍不为零）两 bug；实测 torch 2.14 仍未修（论文 fp32 例子精确复现）。
+  已按论文公式实现 train/stable_losses.py（stable_log_softmax /
+  stable_cross_entropy / stable_soft_target_cross_entropy），接入 SFT/PT
+  （make_stable_ce_trainer）、chunked CE 与 embed 的 InfoNCE；OPD 走 TRL
+  的 log 空间 JSD、RLCD readout 为奖励值不回传，均未动。性质测试覆盖
+  collapse 例（loss=3.046e-8、梯度和=0）、软目标等值零梯度与中等 logit
+  下与标准 CE 的梯度等价。

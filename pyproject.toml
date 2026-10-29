@@ -21,17 +21,17 @@ classifiers = [
 
 dependencies = [
     # ---- 训练底座（最新版，uv.lock 锁定） ----
-    "torch>=2.8",
-    "transformers>=4.57",
-    "peft>=0.17",
-    "trl>=0.22",
-    "accelerate>=1.10",
-    "datasets>=4.0",
-    "tokenizers>=0.22",
-    "deepspeed>=0.17",
+    "torch>=2.11",
+    "transformers>=5.21",
+    "peft>=0.21",
+    "trl>=1.16",
+    "accelerate>=1.15",
+    "datasets>=5.1",
+    "tokenizers>=0.23",
+    "deepspeed>=0.19",
     # ---- 数据 ----
     "numpy>=2",
-    "pyarrow>=18",
+    "pyarrow>=26",
     "pillow>=11",
     "jinja2>=3.1",
     # ---- 配置/CLI ----
@@ -47,12 +47,12 @@ dependencies = [
 
 [project.optional-dependencies]
 # 推理引擎（按需安装）
-vllm = ["vllm>=0.10"]
-sglang = ["sglang>=0.4.0"]
+vllm = ["vllm>=0.32"]
+sglang = ["sglang>=0.5.22"]
 # OpenAI 兼容 API 服务
 serve = ["fastapi>=0.115", "uvicorn[standard]>=0.32", "sse-starlette>=2.1"]
 # 训练页面
-webui = ["gradio>=5.0"]
+webui = ["gradio>=6"]
 # 单卡 LoRA/GRPO 加速（需 NVIDIA GPU + Triton）
 unsloth = ["unsloth>=2025.10.1"]
 # Megatron-LM 4D/5D 并行（需 GPU；megatron-lm 不在 PyPI，手动安装：
@@ -60,12 +60,12 @@ unsloth = ["unsloth>=2025.10.1"]
 # transformer-engine 按 CUDA 版本另装）
 megatron = []
 # 评测
-eval = ["lm-eval>=0.4.9"]
+eval = ["lm-eval>=0.4.13"]
 lighteval = ["lighteval>=0.13.0"]
 # 以下为代码内错误指引中引用的 extras（多为核心依赖的别名，保证指引有效）
-lora = ["peft>=0.17"]
-qlora = ["bitsandbytes>=0.45"]
-deepspeed = ["deepspeed>=0.17"]
+lora = ["peft>=0.21"]
+qlora = ["bitsandbytes>=0.50"]
+deepspeed = ["deepspeed>=0.19"]
 train = ["pyyaml>=6.0"]
 # 全量开发环境
 dev = ["pytest>=8.3", "ruff>=0.8"]

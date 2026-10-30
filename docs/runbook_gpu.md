@@ -218,3 +218,9 @@ unsloth LoRA 加载、fa-auto 在 Turing 上正确降级 sdpa、安装与 CLI �
 - 2026-10-29 终验 v8（5/5 PASS）：AMP 配方日志确认生效，SFT train_loss
   6.486，产物权重扫描 nan_total=0 / inf_total=0（硬门），其 AWQ 导出
   PASS——SFT→AWQ 全链闭环。至此 14 项真机验证全部以真实产物口径通过。
+- 2026-10-30 依赖升级回归（5/5 PASS，单会话 640s）：pyproject 新下限
+  （c676f9f0）后重跑 v8 全套；Colab 实际解析 transformers 5.20.2 /
+  trl 1.17.0 / peft 0.21.2 / datasets 4.8.5 / torch 2.11.0+cu130（notebook
+  以 --no-deps 装 mfschat，版本号为 Colab 环境解析值、个别低于新下限，
+  本地 _mmverify 已在 5.21/5.1 组合验证过）；SFT train_loss 6.486、
+  权重扫描 nan_total=0、AWQ 导出 PASS。

@@ -1,0 +1,24 @@
+# CPO 对比偏好优化示例（DPO 式偏好损失 + chosen NLL 锚，无需先训 RM）
+# 用法：mfschat train --config examples/cpo.yaml
+stage: cpo
+
+model:
+  model_name_or_path: outputs/sft
+  dtype: bfloat16
+
+data:
+  data_files: ["data/preference_pairs.jsonl"]
+  format: dpo_pairwise
+  max_length: 4096
+
+cpo:
+  beta: 0.1       # 偏好损失温度（与 DPO 同量纲）
+  nll_coef: 1.0   # chosen NLL 锚（BC 正则）权重
+  # ref_model: outputs/sft  # 可选：参考模型路径；不填则为无参考退化形式
+
+train:
+  lr: 8.0e-6
+  epochs: 1
+  batch_size: 2
+  grad_accum: 4
+  output_dir: outputs/cpo

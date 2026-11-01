@@ -1,0 +1,27 @@
+# Critic 价值模型训练（prompt+response -> 标量价值，回归 return）
+# 数据格式：对话记录 + 顶层标量字段 "return"，如
+# {"messages": [{"role": "user", "content": "..."},
+#                {"role": "assistant", "content": "..."}], "return": 1.23}
+# "return" 经 Sample.meta 透传给 stage；sharegpt 的 conversations 形式同样可用
+# 用法：mfschat train --config examples/critic.yaml
+stage: critic
+
+model:
+  model_name_or_path: Qwen/Qwen2.5-7B
+  dtype: bfloat16
+
+data:
+  data_files: ["data/critic_returns.jsonl"]
+  format: openai_messages
+  max_length: 2048
+
+critic:
+  loss_type: mse    # mse | huber（huber 对回报离群值更稳）
+  huber_delta: 1.0  # 仅 loss_type=huber 时生效
+
+train:
+  lr: 1.0e-5
+  epochs: 1
+  batch_size: 4
+  grad_accum: 4
+  output_dir: outputs/critic

@@ -224,3 +224,49 @@ unsloth LoRA 加载、fa-auto 在 Turing 上正确降级 sdpa、安装与 CLI �
   以 --no-deps 装 mfschat，版本号为 Colab 环境解析值、个别低于新下限，
   本地 _mmverify 已在 5.21/5.1 组合验证过）；SFT train_loss 6.486、
   权重扫描 nan_total=0、AWQ 导出 PASS。
+- 2026-10-30 v9 全 stage 真机冒烟（26 项，单 T4 会话 85 分钟）：首轮
+  8/26 PASS（env、install、stage_pt、stage_treeopsd、stage_embed、
+  stage_async_grpo、deepspeed_full_ft 与 fsdp2_full_ft——后两者全参
+  形态 NaN=0，至此 DS/FSDP 全参闭环）。本地预验先挖出 3 个真 bug 并
+  已修：pt/rsft 的变长 labels 喂 DataCollatorForLanguageModeling 在
+  transformers 5.x 炸（新增 causal_lm_collator 按字段语义 pad，
+  labels 补 -100、不重建监督）；rm 把因果 LM 交 TRL RewardTrainer
+  被 num_labels=2 拒（改 SequenceClassification num_labels=1，与
+  critic 同口径）。首轮失败 18 项归因四簇并已全部修复（本地 251
+  项测试通过）：(1) 12 项 FP16 GradScaler unscale——train_precision
+  提升原先只接 sft/pt，已中央化：resolve_load_torch_dtype 统一判定
+  「加载 dtype × AMP 标志」，21 处加载调用补传 cfg，rm/critic/opd
+  老师/embed 两塔一并收口；(2) dtype 不一致 3 项——_resolve_dtype
+  加 SM 能力门（SM<8 时 bf16 降 fp16）、PPO value head 按骨干
+  dtype 构造、embed_mm 两塔与投影头构造边界统一；(3) rlcd/rlcd2
+  概率张量 inf/nan——纯 fp16 前向在 T4 吐 NaN/+inf logits，新增
+  sanitize_logits + 采样 LogitsProcessor，读出链改 fp32+log 空间
+  （stable_*），顺带堵奖励被 NaN 静默毒化；(4) sglang 安装失败
+  （outlines_core 现编 wheel）——安装加 0.4.9 回退 pin。复跑
+  （v9b，失败 18 项）当晚因 Colab 免费额度耗尽未开跑，待额度恢复
+  续跑后补记结果。
+- 2026-10-31 v9b 复跑（失败 18 项，单 T4 会话约 80 分钟）：15/20
+  PASS——dpo/orpo/simpo/kto/rm/cpo/critic/rloo/opd/mopd/rsft/
+  embed_mm/decision 全过（精度中央化与 dtype 修复真机确认）。失败
+  5 项：ppo/rlcd/rlcd2 均 rc=137（主机 RAM 被杀）；grpo_lambda
+  2400s 超时；sglang 导入期 triton 不兼容。诊断定论：自有循环
+  stage 模型全程在 CPU RAM，一份 fp32 训练拷贝稳态约 7.9GB
+  （权重+梯度+Adam），ppo 双训练拷贝在免费档 12.7GB 结构性超限；
+  train_precision 提升误伤冻结拷贝（anchor/ref/老师只做推理也被
+  提升 fp32）。grpo_lambda 超时的孤儿进程（harness 超时只杀
+  shell）占 10GB 显存毒死 igrpo/groupwise（次生 CUDA OOM）。
+  已修：load_causal_lm/load_vlm 加 frozen=True 跳过提升、deepcopy
+  型 ref 回铸 fp16（match_frozen_dtype）、rlcd/rlcd2 循环内内存
+  卫生、ppo critic 骨干补吃 LoRA 配置（与 policy 同口径）。
+- 2026-11-01 v9c 微复跑（5 项，35 分钟）：ppo（LoRA 形态）PASS、
+  rlcd PASS（读出校准 ECE 0.049→0.000）、grpo 三变体全 PASS
+  （lambda 正常跑完，坐实 v9b 超时为孤儿进程次生问题；harness
+  已改超时杀进程组+训完清产物）。rlcd2 全参形态仍 rc=137（每条
+  trace 的 (L,V) log_softmax 计算图保留至 backward，峰值压线）。
+  2026-11-01 v9d 单项复跑：rlcd2 LoRA 形态 PASS（2074s；该 stage
+  自有循环模型驻留 CPU，耗时与 GPU 空转均属此设计），至此 v9 系列
+  26 项全部有着落：25 项真机 PASS + sglang 1 项环境受限。sglang 三路
+  皆败定性为环境限制：最新版 outlines_core 需 Rust 现编 wheel、
+  0.4.9 配新 triton 导入失败、配 triton 3.2 又与 torch 2.11
+  本体冲突——免费 Colab 版本矩阵无解，非 mfschat 代码问题，
+  待其他栈（如 Kaggle 解锁）再验。

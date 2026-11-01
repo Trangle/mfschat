@@ -134,7 +134,9 @@ def run(cfg: StageConfig) -> None:
     tokenizer = load_tokenizer(cfg.model_name_or_path, model_cfg)
     if tokenizer.pad_token is None:
         tokenizer.pad_token = tokenizer.eos_token
-    model = load_causal_lm(cfg.model_name_or_path, model_cfg, section(cfg, "parallel"))
+    model = load_causal_lm(
+        cfg.model_name_or_path, model_cfg, section(cfg, "parallel"), cfg=cfg, train_cfg=train_cfg
+    )
     model = maybe_apply_lora(model, cfg)
     device = next(model.parameters()).device
 

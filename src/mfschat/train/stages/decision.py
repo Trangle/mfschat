@@ -146,7 +146,13 @@ def run(cfg: StageConfig) -> None:
         def __getitem__(self, i):
             return feats[i]
 
-    model = load_causal_lm(cfg.model_name_or_path, section(cfg, "model"), section(cfg, "parallel"))
+    model = load_causal_lm(
+        cfg.model_name_or_path,
+        section(cfg, "model"),
+        section(cfg, "parallel"),
+        cfg=cfg,
+        train_cfg=train_cfg,
+    )
     model = maybe_apply_lora(model, cfg)
     args = build_training_args(cfg, train_cfg)
     args.remove_unused_columns = False

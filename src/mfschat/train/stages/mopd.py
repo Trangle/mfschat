@@ -175,14 +175,25 @@ def run(cfg: StageConfig) -> None:
         f" 其余走 {default_domain}），老师: {list(teachers)}"
     )
 
-    model = load_causal_lm(cfg.model_name_or_path, model_cfg, section(cfg, "parallel"))
+    model = load_causal_lm(
+        cfg.model_name_or_path, model_cfg, section(cfg, "parallel"), cfg=cfg, train_cfg=train_cfg
+    )
     model = maybe_apply_lora(model, cfg)
 
-    # 老师模型全部在 stage 侧加载（dtype 与学生一致）
+    # 老师模型全部在 stage 侧加载（冻结拷贝：frozen=True 跳过 fp32
+    # 提升、经 _resolve_dtype 能力门解析，省主机内存——见 _common 的
+    # v9b OOM 注记）
     teacher_models = {}
     for domain, path in teachers.items():
         print(f"[mfschat][mopd] 加载老师 [{domain}]: {path}")
-        teacher_models[domain] = load_causal_lm(path, model_cfg, section(cfg, "parallel"))
+        teacher_models[domain] = load_causal_lm(
+            path,
+            model_cfg,
+            section(cfg, "parallel"),
+            cfg=cfg,
+            train_cfg=train_cfg,
+            frozen=True,
+        )
 
     base_args = build_training_args(cfg, train_cfg)
     distill_kwargs = dict(

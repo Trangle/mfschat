@@ -38,7 +38,15 @@ from __future__ import annotations
 
 import string
 
-from ._common import load_causal_lm, load_samples, load_tokenizer, maybe_apply_lora, section
+from ._common import (
+    load_causal_lm,
+    load_samples,
+    load_tokenizer,
+    make_sampling_processor,
+    maybe_apply_lora,
+    sanitize_logits,
+    section,
+)
 from .base import StageConfig, register_stage
 
 _LETTERS = string.ascii_uppercase
@@ -76,10 +84,13 @@ def _option_token_ids(tokenizer, k: int) -> list[int]:
 
 @register_stage("rlcd")
 def run(cfg: StageConfig) -> None:
+    import gc
+
     import torch
     import torch.nn.functional as F
 
     from mfschat.train.scoring_rules import fit_temperature
+    from mfschat.train.stable_losses import stable_log_softmax, stable_softmax
 
     from .decision import decision_items
 
@@ -108,7 +119,9 @@ def run(cfg: StageConfig) -> None:
     tokenizer = load_tokenizer(cfg.model_name_or_path, model_cfg)
     if tokenizer.pad_token is None:
         tokenizer.pad_token = tokenizer.eos_token
-    model = load_causal_lm(cfg.model_name_or_path, model_cfg, section(cfg, "parallel"))
+    model = load_causal_lm(
+        cfg.model_name_or_path, model_cfg, section(cfg, "parallel"), cfg=cfg, train_cfg=train_cfg
+    )
     model = maybe_apply_lora(model, cfg)
     device = next(model.parameters()).device
 
@@ -117,7 +130,14 @@ def run(cfg: StageConfig) -> None:
         anchor_path = rlcd_cfg.get("anchor_model")
         if not anchor_path:
             raise ValueError("rlcd.stage=2 需 rlcd.anchor_model 指向 stage 1 的产物（KL 锚）")
-        anchor = load_causal_lm(str(anchor_path), model_cfg, section(cfg, "parallel"))
+        anchor = load_causal_lm(
+            str(anchor_path),
+            model_cfg,
+            section(cfg, "parallel"),
+            cfg=cfg,
+            train_cfg=train_cfg,
+            frozen=True,  # KL 锚只做推理：跳过 fp32 提升，省一份主权重的主机内存（v9b OOM）
+        )
         anchor.eval()
         for p in anchor.parameters():
             p.requires_grad_(False)
@@ -140,6 +160,7 @@ def run(cfg: StageConfig) -> None:
                 temperature=temp,
                 num_return_sequences=m_rat,
                 pad_token_id=tokenizer.pad_token_id,
+                logits_processor=[make_sampling_processor()],
             )
         texts = []
         for row in out:
@@ -154,7 +175,7 @@ def run(cfg: StageConfig) -> None:
         text = prompt + rationale + ("\n" if rationale else "") + marker
         ids = tokenizer(text, return_tensors="pt").to(device)
         logits = model(**ids).logits[0, -1]
-        return logits[option_ids(k)]
+        return sanitize_logits(logits[option_ids(k)], tag="rlcd-readout")
 
     def rationale_logp(prompt: str, rationale: str, mdl) -> torch.Tensor:
         """log π_mdl(r | prompt)：rationale token 的 logprob 和（可微/不可微由 mdl 决定）。"""
@@ -164,14 +185,18 @@ def run(cfg: StageConfig) -> None:
             return torch.zeros((), device=device)
         full = torch.cat([p_ids, r_ids]).unsqueeze(0).to(device)
         logits = mdl(input_ids=full).logits[0]
-        lp = F.log_softmax(logits[len(p_ids) - 1 : -1].float(), dim=-1)
+        lp = stable_log_softmax(
+            sanitize_logits(logits[len(p_ids) - 1 : -1], tag="rlcd-logp"), dim=-1
+        )
         return lp.gather(-1, r_ids.to(device).unsqueeze(-1)).sum()
 
-    def rule_reward(u: torch.Tensor, target: int) -> torch.Tensor:
+    def rule_reward(lg: torch.Tensor, target: int) -> torch.Tensor:
+        """严格真值评分（输入为读出 logits，fp32 + log 空间计算）。"""
         if rule == "brier":  # J = 1 - ||u - e_y||^2
+            u = stable_softmax(lg, dim=-1)
             onehot = F.one_hot(torch.tensor(target, device=u.device), num_classes=len(u)).float()
             return 1.0 - ((u - onehot) ** 2).sum()
-        return torch.log(u[target].clamp_min(1e-9))  # log score
+        return stable_log_softmax(lg, dim=-1)[target]  # log score（log 空间精确值）
 
     params = [p for p in model.parameters() if p.requires_grad]
     optim = torch.optim.AdamW(params, lr=float(train_cfg["lr"]))
@@ -186,16 +211,16 @@ def run(cfg: StageConfig) -> None:
             readouts, rewards = [], []
             for r in rationales:
                 lg = readout_logits(prompt, r, k)
-                u = F.softmax(lg.float(), dim=-1)
+                u = stable_softmax(lg, dim=-1)
                 readouts.append(lg)
                 with torch.no_grad():
-                    rewards.append(float(rule_reward(u, it["target"])))
+                    rewards.append(float(rule_reward(lg, it["target"])))
                     tot_acc += float(u.argmax().item() == it["target"])
                 n_empty += int(not r)
                 n_all += 1
             tot_reward += sum(rewards)
             # pathwise 损失：-mean J（梯度只经读出）
-            losses = [-rule_reward(F.softmax(lg.float(), dim=-1), it["target"]) for lg in readouts]
+            losses = [-rule_reward(lg, it["target"]) for lg in readouts]
             loss = torch.stack(losses).mean()
             if stage_no == 2:
                 kl_terms, logps = [], []
@@ -212,6 +237,10 @@ def run(cfg: StageConfig) -> None:
             loss.backward()
             torch.nn.utils.clip_grad_norm_(params, 1.0)
             optim.step()
+            # 内存卫生：本題 M 份读出前向图在 backward 后只剩引用，及时
+            # 释放，避免跨题残留把主机 RAM 峰值推过上限（v9b rc=137）
+            del loss, readouts, losses
+            gc.collect()
         n_q = max(n_all, 1)
         print(
             f"[mfschat][rlcd] epoch {ep + 1}/{epochs} 平均{rule}奖励 "
@@ -230,8 +259,8 @@ def run(cfg: StageConfig) -> None:
             for it in items:
                 prompt = rlcd_prompt(it["context"], it["options"])
                 r = sample_rationales(prompt)[0]
-                u = F.softmax(readout_logits(prompt, r, len(it["options"])).float(), dim=-1)
-                lps.append(torch.log(u.clamp_min(1e-9)).tolist())
+                lg = readout_logits(prompt, r, len(it["options"]))
+                lps.append(stable_log_softmax(lg, dim=-1).tolist())
                 tgts.append(it["target"])
         t_fit, ece_b, ece_a = fit_temperature(lps, tgts)
         import json as _json

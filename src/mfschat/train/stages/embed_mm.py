@@ -14,6 +14,7 @@ from ._common import (
     build_training_args,
     load_samples,
     maybe_muon_optimizers,
+    resolve_load_torch_dtype,
     section,
     train_with_resume,
 )
@@ -177,6 +178,10 @@ def run(cfg: StageConfig) -> None:
         mod_b,
         shared_dim=mm_cfg.get("shared_dim"),
         trust_remote_code=trust,
+        # 双塔 dtype 与 AMP 标志同出 train_precision 配方：此前塔按
+        # checkpoint 原生 dtype（bf16）加载，与 fp32 的 pixel_values /
+        # AMP fp16 混算直接报 dtype mismatch（2026-10-30 Colab v9）
+        dtype=resolve_load_torch_dtype(cfg, train_cfg),
     )
 
     args = build_training_args(cfg, train_cfg)

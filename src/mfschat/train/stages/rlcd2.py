@@ -41,7 +41,15 @@ cfg.extra 参数（-> 默认值）：
 
 from __future__ import annotations
 
-from ._common import load_causal_lm, load_samples, load_tokenizer, maybe_apply_lora, section
+from ._common import (
+    load_causal_lm,
+    load_samples,
+    load_tokenizer,
+    make_sampling_processor,
+    maybe_apply_lora,
+    sanitize_logits,
+    section,
+)
 from .base import StageConfig, register_stage
 from .rlcd import _option_token_ids, rlcd_prompt
 
@@ -51,6 +59,7 @@ def _direct_probs(model, tokenizer, context: str, options: list[str], device):
     import torch
 
     from mfschat.serve.decide import build_option_sequences
+    from mfschat.train.stable_losses import stable_log_softmax, stable_softmax
 
     built = build_option_sequences(tokenizer, context, options)
     seqs = [b[0] for b in built]
@@ -65,7 +74,7 @@ def _direct_probs(model, tokenizer, context: str, options: list[str], device):
     )
     with torch.no_grad():
         logits = model(input_ids=input_ids, attention_mask=attn).logits
-    logp = torch.log_softmax(logits.float(), dim=-1)
+    logp = stable_log_softmax(sanitize_logits(logits, tag="rlcd2-direct"), dim=-1)
     out = []
     for i, s in enumerate(seqs):
         start = maxlen - len(s)
@@ -73,25 +82,29 @@ def _direct_probs(model, tokenizer, context: str, options: list[str], device):
         for j in range(len(s) - opt_lens[i], len(s)):
             total += float(logp[i, start + j - 1, s[j]])
         out.append(total)
-    return torch.softmax(torch.tensor(out), dim=-1).tolist()
+    scores = sanitize_logits(torch.tensor(out), tag="rlcd2-direct")
+    return stable_softmax(scores, dim=-1).tolist()
 
 
 def _readout_probs(model, tokenizer, prompt: str, trace: str, opt_ids, device, marker: str):
     """Think 读出 p1：prompt+trace+marker 末位 logits 的选项分布（无梯度）。"""
     import torch
-    import torch.nn.functional as F
+
+    from mfschat.train.stable_losses import stable_softmax
 
     text = prompt + trace + ("\n" if trace else "") + marker
     ids = tokenizer(text, return_tensors="pt").to(device)
     with torch.no_grad():
         logits = model(**ids).logits[0, -1]
-    return F.softmax(logits[opt_ids].float(), dim=-1).tolist()
+    probs = stable_softmax(sanitize_logits(logits[opt_ids], tag="rlcd2-readout"), dim=-1)
+    return probs.tolist()
 
 
 def _trace_token_logps(model, tokenizer, prompt: str, trace: str, device):
     """trace 逐 token 的 log π_model（张量，梯度由 model 决定）。"""
     import torch
-    import torch.nn.functional as F
+
+    from mfschat.train.stable_losses import stable_log_softmax
 
     p_ids = tokenizer(prompt, return_tensors="pt")["input_ids"][0]
     r_ids = tokenizer(trace, return_tensors="pt", add_special_tokens=False)["input_ids"][0]
@@ -99,12 +112,14 @@ def _trace_token_logps(model, tokenizer, prompt: str, trace: str, device):
         return torch.zeros(0, device=device)
     full = torch.cat([p_ids, r_ids]).unsqueeze(0).to(device)
     logits = model(input_ids=full).logits[0]
-    lp = F.log_softmax(logits[len(p_ids) - 1 : -1].float(), dim=-1)
+    lp = stable_log_softmax(sanitize_logits(logits[len(p_ids) - 1 : -1], tag="rlcd2-logp"), dim=-1)
     return lp.gather(-1, r_ids.to(device).unsqueeze(-1)).squeeze(-1)
 
 
 @register_stage("rlcd2")
 def run(cfg: StageConfig) -> None:
+    import gc
+
     import torch
 
     from mfschat.data.rewards.rlcd2 import (
@@ -148,12 +163,21 @@ def run(cfg: StageConfig) -> None:
     tokenizer = load_tokenizer(cfg.model_name_or_path, model_cfg)
     if tokenizer.pad_token is None:
         tokenizer.pad_token = tokenizer.eos_token
-    model = load_causal_lm(cfg.model_name_or_path, model_cfg, section(cfg, "parallel"))
+    model = load_causal_lm(
+        cfg.model_name_or_path, model_cfg, section(cfg, "parallel"), cfg=cfg, train_cfg=train_cfg
+    )
     model = maybe_apply_lora(model, cfg)
     device = next(model.parameters()).device
 
     ref_path = str(rc.get("ref_model") or cfg.model_name_or_path)
-    ref = load_causal_lm(ref_path, model_cfg, section(cfg, "parallel"))
+    ref = load_causal_lm(
+        ref_path,
+        model_cfg,
+        section(cfg, "parallel"),
+        cfg=cfg,
+        train_cfg=train_cfg,
+        frozen=True,  # 冻结参考只做读出推理：跳过 fp32 提升，省一份主权重的主机内存（v9b OOM）
+    )
     ref.eval()
     for p in ref.parameters():
         p.requires_grad_(False)
@@ -176,6 +200,7 @@ def run(cfg: StageConfig) -> None:
                 temperature=temp,
                 num_return_sequences=g_traces,
                 pad_token_id=tokenizer.pad_token_id,
+                logits_processor=[make_sampling_processor()],
             )
         texts = []
         for row in out:
@@ -249,6 +274,10 @@ def run(cfg: StageConfig) -> None:
             loss.backward()
             torch.nn.utils.clip_grad_norm_(params, 1.0)
             optim.step()
+            # 内存卫生：本題 G 条 trace 的 logp 图及时释放，避免跨题
+            # 残留把主机 RAM 峰值推过上限（v9b rc=137）
+            del loss, pg_terms, kl_terms
+            gc.collect()
         n = max(n_tr, 1)
         print(
             f"[mfschat][rlcd2] epoch {ep + 1}/{epochs} 平均奖励 {tot_r / n:.4f}，"

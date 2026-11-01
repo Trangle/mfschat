@@ -27,9 +27,19 @@
   split_is_log_ratio 做此拆分；段上 train_token_logps（trainer
   侧 old logits）缺失时两项纠缠、不可分（missing old logits），
   样本带齐该字段时 loss stats 分开报告两项的 |log ratio|。
-- TODO（放宽 staleness 的路线）：大 staleness（≥2）下想保持
-  稳定，需引入 GAC 类梯度对齐稳定器（arXiv:2603.01501），
-  不是只调大 async.max_staleness 默认值；稳定器未实现前默认 1。
+- **GAC 梯度对齐稳定器**（放宽 staleness 的路线，最小实现，
+  async.gac.* 开关，默认关）：大 staleness（≥2）下只调大
+  async.max_staleness 默认值不够——陈旧段的行为分布已漂移，
+  其 PG 梯度方向与当前策略系统性失配。这里的 GAC 是按段级
+  对齐度量做梯度缩放的最小可用版（题意源自 arXiv:2603.01501，
+  全文算法未在此复刻，近似点见 gac_weight docstring）：用段内
+  已记录的 log-ratio（当前 logp − 行为 logp）算离散度
+  d = mean|lr| + std(lr)，段权重 w = floor + (1−floor)·
+  exp(−kappa·d)，仅对版本落后 ≥ async.gac.min_staleness
+  （默认 2）的段生效，与 IS 权重相乘后作用于 PG 项；权重为
+  detached 标量，即纯梯度缩放，不改变 IS 的无偏校正目标，
+  也同样修不了状态分布漂移（与 IS 同界）。开启后可把
+  max_staleness 显式放宽到 2+ 再配合监控 mean_gac_weight。
 
 为何新 stage 而非扩展 grpo：同步 grpo 走 TRL GRPOTrainer（生成
 与训练在同一调用内串行），异步管线需要自有 producer/trainer
@@ -62,6 +72,10 @@ cfg.extra 参数（-> 默认值）：
     async.is_clip_max / is_clip_min: float -> 依 mode（truncate 2.0；
         mask [0.5, 5.0]；clip [0.0, 10.0]）
     async.beta: float -> 0.0（k3 KL 系数，>0 时加载冻结参考模型）
+    async.gac.enabled: bool -> False（GAC 稳定器开关，开启打印生效日志）
+    async.gac.min_staleness: int -> 2（段版本落后达此值才被 GAC 缩放）
+    async.gac.floor: float -> 0.1（GAC 权重下限，取值 [0, 1)）
+    async.gac.kappa: float -> 1.0（GAC 离散度衰减系数，>= 0）
     async.scale_rewards: bool -> True（组优势除以组内 std，GRPO 口径）
     async.store_snapshot: str | None -> None（退出时把未完成轨迹快照
         写到该 json 路径，下次同路径自动恢复）
@@ -78,6 +92,7 @@ from ._common import (
     load_samples,
     load_tokenizer,
     make_reward_adapters,
+    match_frozen_dtype,
     maybe_apply_lora,
     section,
 )
@@ -87,6 +102,11 @@ IS_MODES = ("none", "token_clip", "token_truncate", "token_mask", "sequence")
 
 #: async.max_staleness 缺省值：最旧段版本落后当前版本的上限（保守口径）。
 DEFAULT_MAX_STALENESS = 1
+
+#: GAC 稳定器缺省参数（async.gac.* 可覆盖）。
+GAC_DEFAULT_MIN_STALENESS = 2
+GAC_DEFAULT_FLOOR = 0.1
+GAC_DEFAULT_KAPPA = 1.0
 
 
 def compute_advantages(
@@ -138,6 +158,118 @@ def split_is_log_ratio(cur_logps, beh_logps, train_beh_logps=None):
     discrepancy = (train_beh_logps - beh_logps).detach()
     staleness = (cur_logps - train_beh_logps).detach()
     return total, discrepancy, staleness
+
+
+def segment_divergence(log_ratio) -> float:
+    """段级对齐离散度：d = mean(|lr|) + std(lr)（总体 std，detached）。
+
+    log_ratio 为一段内逐 token 的 log p_cur − log p_beh。d = 0 当且
+    仅当当前策略与行为策略在该段逐 token 完全一致（on-policy）；
+    均值项度量系统性漂移、std 项度量段内抖动，两者任一变大都说明
+    该段梯度与当前策略失配。空段 d = 0。
+    """
+    import torch
+
+    lr = torch.as_tensor(log_ratio, dtype=torch.float64).detach().reshape(-1)
+    if lr.numel() == 0:
+        return 0.0
+    return float(lr.abs().mean() + lr.std(unbiased=False))
+
+
+def gac_weight(
+    divergence: float,
+    *,
+    floor: float = GAC_DEFAULT_FLOOR,
+    kappa: float = GAC_DEFAULT_KAPPA,
+) -> float:
+    """GAC 段权重：w = floor + (1 − floor) · exp(−kappa · d)。
+
+    口径与近似点（本仓最小实现，非论文全文复刻）：TODO 注释
+    （arXiv:2603.01501）只点题"GAC 类梯度对齐稳定器"，未给公式；
+    这里取可落地的段级形式——对齐度量只用段上已记录的量
+    （行为 logp 与当前 logp 的 log-ratio，见 segment_divergence），
+    权重是 detached 标量、乘在 IS 校正后的 PG 项上，即对该段的
+    梯度贡献做纯缩放：d = 0（版本差 0 且同分布）时 w = 1、无
+    影响；d 越大 w 单调衰减并以 floor 为下限（不归零，保留最弱
+    信号、避免整段梯度消失）。它不修正 IS 的估计目标，也不处理
+    状态分布漂移（那是 trajectory_version_mode 的职责）。
+    """
+    import math
+
+    if not 0.0 <= floor < 1.0:
+        raise ValueError(f"gac floor 须在 [0, 1)，got {floor}")
+    if kappa < 0.0:
+        raise ValueError(f"gac kappa 须 >= 0，got {kappa}")
+    d = max(0.0, float(divergence))
+    return float(floor + (1.0 - floor) * math.exp(-kappa * d))
+
+
+def gac_token_weights(
+    cur_logps,
+    beh_logps,
+    segments,
+    current_version: int | None,
+    *,
+    min_staleness: int = GAC_DEFAULT_MIN_STALENESS,
+    floor: float = GAC_DEFAULT_FLOOR,
+    kappa: float = GAC_DEFAULT_KAPPA,
+):
+    """逐 token GAC 权重（detached，与 cur_logps 同形状）+ 诊断。
+
+    segments 为样本的 RolloutSegment 列表（段长/版本戳来源）。
+    逐段门控：current_version − seg.policy_version >= min_staleness
+    的段按其离散度缩放，其余段权重 1；current_version 为 None
+    （无版本上下文）时全 1——不知陈旧度就不臆测缩放。段长与
+    logps 总长对不齐时回退为整样本一段（版本取最旧段）。
+    返回 (weights, {"mean": float, "n_scaled_segments": int})。
+    """
+    import torch
+
+    total = cur_logps.numel()
+    ones = torch.ones_like(cur_logps)
+    if current_version is None or total == 0 or not segments:
+        return ones, {"mean": 1.0, "n_scaled_segments": 0}
+    spans = [(len(s.token_ids), int(s.policy_version)) for s in segments]
+    if sum(n for n, _ in spans) != total:
+        spans = [(total, min(v for _, v in spans))]
+    log_ratio = (cur_logps - beh_logps).detach()
+    out = ones.clone()
+    n_scaled = 0
+    weighted = 0.0
+    pos = 0
+    for n, ver in spans:
+        if n > 0 and current_version - ver >= min_staleness:
+            w = gac_weight(
+                segment_divergence(log_ratio[pos : pos + n]), floor=floor, kappa=kappa
+            )
+            out[pos : pos + n] = w
+            weighted += w * n
+            if w < 1.0:
+                n_scaled += 1
+        else:
+            weighted += float(n)
+        pos += n
+    return out, {"mean": weighted / total, "n_scaled_segments": n_scaled}
+
+
+def parse_gac_config(raw) -> dict:
+    """async.gac 子 dict -> 规范化 dict（enabled/min_staleness/floor/kappa）。
+
+    raw 为 None/缺失即全默认（关闭）。floor/kappa 的取值域在这里
+    提前校验（复用 gac_weight 的校验），避免训练中途才炸。
+    """
+    if raw is None:
+        raw = {}
+    if not isinstance(raw, dict):
+        raise ValueError(f"async.gac 须为映射，got {type(raw).__name__}")
+    cfg = {
+        "enabled": bool(raw.get("enabled", False)),
+        "min_staleness": int(raw.get("min_staleness", GAC_DEFAULT_MIN_STALENESS)),
+        "floor": float(raw.get("floor", GAC_DEFAULT_FLOOR)),
+        "kappa": float(raw.get("kappa", GAC_DEFAULT_KAPPA)),
+    }
+    gac_weight(0.0, floor=cfg["floor"], kappa=cfg["kappa"])  # 取值域校验
+    return cfg
 
 
 def is_weights(
@@ -209,6 +341,8 @@ def async_grpo_loss(
     is_mode: str = "token_truncate",
     is_clip_min=None,
     is_clip_max=None,
+    gac: dict | None = None,
+    current_version: int | None = None,
 ):
     """组装一个 batch 的异步 GRPO 损失，返回 (loss, stats)。
 
@@ -218,14 +352,22 @@ def async_grpo_loss(
     监控校正强度与陈旧漂移；样本带齐 train_token_logps 时另含
     mean_abs_is_discrepancy / mean_abs_is_staleness（IS 两因子
     分开计量，见 split_is_log_ratio），缺失时不报告这两项。
+    gac 为 async.gac 配置 dict（parse_gac_config 规范化或原始
+    子 dict 均可）：enabled 时陈旧段的 IS 权重再乘 GAC 段权重
+    （见 gac_token_weights，需同时给 current_version），stats
+    另含 mean_gac_weight / n_gac_scaled_samples；未启用时本函数
+    行为与无 GAC 时逐数值一致。
     """
     import torch
 
     if len(samples) != len(advantages):
         raise ValueError("samples 与 advantages 长度不一致")
+    gac_cfg = parse_gac_config(gac) if gac is not None else {"enabled": False}
     pg_terms, kl_terms = [], []
     w_all, lr_all = [], []
     disc_all, stale_all = [], []  # IS 两因子（仅带 train logp 的样本）
+    gac_means: list[float] = []
+    n_gac_scaled = 0
     for s, adv in zip(samples, advantages, strict=True):
         cur = token_logps(model, s.prompt_ids, s.token_ids, device)
         if cur.numel() == 0:
@@ -238,6 +380,21 @@ def async_grpo_loss(
             else torch.tensor(train_beh_vals, dtype=torch.float32, device=device)
         )
         w = is_weights(cur, beh, is_mode, is_clip_min, is_clip_max, train_beh)
+        if gac_cfg["enabled"]:
+            gw, gac_info = gac_token_weights(
+                cur,
+                beh,
+                getattr(s, "segments", None) or [],
+                current_version,
+                min_staleness=gac_cfg["min_staleness"],
+                floor=gac_cfg["floor"],
+                kappa=gac_cfg["kappa"],
+            )
+            # sequence 模式 w 为整序标量：乘样本级 GAC 均值（token 加权）
+            w = w * (gac_info["mean"] if w.dim() == 0 else gw)
+            gac_means.append(gac_info["mean"])
+            if gac_info["n_scaled_segments"]:
+                n_gac_scaled += 1
         if w.dim() == 0:  # sequence 模式：标量权重作用于整序
             pg_terms.append(-(w * adv * cur).mean())
             w_all.append(w.detach().reshape(1))
@@ -270,6 +427,11 @@ def async_grpo_loss(
     if disc_all and stale_all:
         stats["mean_abs_is_discrepancy"] = float(torch.cat(disc_all).mean())
         stats["mean_abs_is_staleness"] = float(torch.cat(stale_all).mean())
+    if gac_cfg["enabled"]:
+        stats["mean_gac_weight"] = (
+            sum(gac_means) / len(gac_means) if gac_means else 1.0
+        )
+        stats["n_gac_scaled_samples"] = n_gac_scaled
     return loss, stats
 
 
@@ -343,6 +505,13 @@ def run(cfg: StageConfig) -> None:
     is_mode = str(ac.get("is_mode", "token_truncate"))
     if is_mode not in IS_MODES:
         raise ValueError(f"async.is_mode 非法: {is_mode!r}, choose from {IS_MODES}")
+    gac_cfg = parse_gac_config(ac.get("gac"))
+    if gac_cfg["enabled"]:
+        print(
+            "[mfschat][async_grpo] GAC 梯度对齐稳定器已启用: "
+            f"min_staleness={gac_cfg['min_staleness']}, floor={gac_cfg['floor']}, "
+            f"kappa={gac_cfg['kappa']}（陈旧段按 log-ratio 离散度缩放梯度）"
+        )
     beta = float(ac.get("beta", 0.0))
     snapshot_path = ac.get("store_snapshot")
 
@@ -368,7 +537,9 @@ def run(cfg: StageConfig) -> None:
         f"G={group_size}，backend={backend_name}"
     )
 
-    policy = load_causal_lm(cfg.model_name_or_path, model_cfg, section(cfg, "parallel"))
+    policy = load_causal_lm(
+        cfg.model_name_or_path, model_cfg, section(cfg, "parallel"), cfg=cfg, train_cfg=train_cfg
+    )
     policy = maybe_apply_lora(policy, cfg)
     device = next(policy.parameters()).device
 
@@ -377,6 +548,8 @@ def run(cfg: StageConfig) -> None:
         ref = copy.deepcopy(policy).eval()
         for p in ref.parameters():
             p.requires_grad_(False)
+        # 冻结拷贝回铸到冻结 dtype，避免多占一份 fp32 主权重（见 _common）
+        ref = match_frozen_dtype(ref, cfg, train_cfg)
         print("[mfschat][async_grpo] KL 参考模型已加载（冻结）")
 
     # ---- 生成后端：rollout 用独立权重副本，与 trainer 阶段性同步
@@ -486,6 +659,8 @@ def run(cfg: StageConfig) -> None:
                 is_mode=is_mode,
                 is_clip_min=ac.get("is_clip_min"),
                 is_clip_max=ac.get("is_clip_max"),
+                gac=gac_cfg,
+                current_version=version,
             )
             optim.zero_grad()
             loss.backward()
@@ -493,10 +668,17 @@ def run(cfg: StageConfig) -> None:
             optim.step()
             mean_r = sum(float(s.reward or 0.0) for s in batch) / len(batch)
             mean_stale = sum(s.staleness(version) for s in batch) / len(batch)
+            gac_note = (
+                f" gac_w={stats['mean_gac_weight']:.3f}"
+                f"(scaled {stats['n_gac_scaled_samples']})"
+                if gac_cfg["enabled"]
+                else ""
+            )
             print(
                 f"[mfschat][async_grpo] step {step}/{max_steps} loss={float(loss.detach()):.4f} "
                 f"reward={mean_r:.4f} stale={mean_stale:.2f} "
-                f"is_w={stats['mean_is_weight']:.3f} |logr|={stats['mean_abs_log_ratio']:.4f} "
+                f"is_w={stats['mean_is_weight']:.3f} |logr|={stats['mean_abs_log_ratio']:.4f}"
+                f"{gac_note} "
                 f"buffer={buffer.stats()}"
             )
             if step % sync_interval == 0:
@@ -523,11 +705,18 @@ def run(cfg: StageConfig) -> None:
 
 __all__ = [
     "DEFAULT_MAX_STALENESS",
+    "GAC_DEFAULT_FLOOR",
+    "GAC_DEFAULT_KAPPA",
+    "GAC_DEFAULT_MIN_STALENESS",
     "IS_MODES",
     "async_grpo_loss",
     "compute_advantages",
+    "gac_token_weights",
+    "gac_weight",
     "is_weights",
+    "parse_gac_config",
     "run",
+    "segment_divergence",
     "split_is_log_ratio",
     "token_logps",
 ]

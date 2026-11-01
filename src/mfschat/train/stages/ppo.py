@@ -23,6 +23,7 @@ from ._common import (
     load_samples,
     load_tokenizer,
     make_reward_adapters,
+    match_frozen_dtype,
     maybe_apply_lora,
     section,
 )
@@ -45,6 +46,48 @@ def gae(rewards, values, gamma: float = 1.0, lam: float = 0.95):
         adv[t] = acc
     returns = [a + v for a, v in zip(adv, values, strict=True)]
     return adv, returns
+
+
+def token_entropies(logits):
+    """逐位置 token 熵 H = -Σ_v p_v · log p_v，logits (..., V) → (...,)。
+
+    log p 用 stable_log_softmax（最大值项不进 LSE 求和），避免大 margin 下
+    softmax 塌缩把小概率项的熵贡献/梯度舍入掉（arXiv:2610.31642）。
+    纯函数（张量进张量出），供单测。
+    """
+    from ..stable_losses import stable_log_softmax
+
+    logp = stable_log_softmax(logits.float(), dim=-1)
+    return -(logp.exp() * logp).sum(dim=-1)
+
+
+def entropy_bonus(entropies, entropy_coef: float):
+    """熵奖励加到 policy loss 上的项：-coef · mean(H)（对 response token 平均）。
+
+    coef=0 时恒为 0；run() 在 coef=0 时更不会去算熵，路径与无熵奖励完全一致。
+    """
+    return -float(entropy_coef) * entropies.mean()
+
+
+def build_value_head(hidden: int, dtype):
+    """构造 critic 的标量 value head，dtype 与 critic 骨干参数一致。
+
+    在构造这一边界对齐：骨干按 model.dtype 加载（可为 fp16），head 若
+    保持 nn.Linear 默认 fp32，第一次前向即 Half/Float 相撞
+    （2026-10-30 Colab v9 实测，rollout 的 _values 处）。
+    """
+    import torch
+
+    return torch.nn.Linear(hidden, 1, dtype=dtype)
+
+
+def values_from_hidden(hidden, value_head):
+    """hidden (L, H) -> 逐位置 value (L,)，出口统一 float32。
+
+    value 的消费方（GAE 列表化、与 fp32 target 的 MSE）都在 fp32 口径
+    下工作；在此单点 cast，各调用点不再各自处理 dtype。
+    """
+    return value_head(hidden).squeeze(-1).float()
 
 
 @register_stage("ppo")
@@ -75,8 +118,6 @@ def run(cfg: StageConfig) -> None:
     vapo_alpha = float(pc.get("vapo_alpha", 0.05))
     value_pretrain = int(pc.get("value_pretrain_steps", 2 if vapo else 0))
     max_len = int(pc.get("max_completion_length", rl_cfg.get("max_completion_length", 512)))
-    if entropy_coef:
-        print("[mfschat][ppo] entropy_coef 暂未实现熵奖励，已忽略")
     temperature = float(rl_cfg.get("temperature", 1.0)) or 1.0
 
     samples = load_samples(cfg)
@@ -97,17 +138,29 @@ def run(cfg: StageConfig) -> None:
     else:
         rweights = [1.0] * len(adapters)
 
-    policy = load_causal_lm(cfg.model_name_or_path, model_cfg, section(cfg, "parallel"))
+    policy = load_causal_lm(
+        cfg.model_name_or_path, model_cfg, section(cfg, "parallel"), cfg=cfg, train_cfg=train_cfg
+    )
     policy = maybe_apply_lora(policy, cfg)
     device = next(policy.parameters()).device
     ref = copy.deepcopy(policy).eval()
     for p in ref.parameters():
         p.requires_grad_(False)
+    # ref 是从已提升的 policy deepcopy 来的：回铸到冻结 dtype（fp16），
+    # 免占一份 fp32 主权重的主机内存（v9b OOM：policy+ref+critic 三份
+    # fp32 拷贝是 rc=137 的构成之一）；ref 只算 logp，.float() 出口不变
+    ref = match_frozen_dtype(ref, cfg, train_cfg)
 
     critic_path = pc.get("critic_model") or cfg.model_name_or_path
-    critic_base = load_causal_lm(critic_path, model_cfg, section(cfg, "parallel"))
+    critic_base = load_causal_lm(
+        critic_path, model_cfg, section(cfg, "parallel"), cfg=cfg, train_cfg=train_cfg
+    )
+    # critic 骨干与 policy 同口径吃 lora 配置：LoRA 时只训 adapter + value head，
+    # 否则双训练拷贝在小内存机上结构性超限（v9b ppo rc=137 的构成之一）
+    critic_base = maybe_apply_lora(critic_base, cfg)
     hidden = int(critic_base.config.hidden_size)
-    value_head = torch.nn.Linear(hidden, 1).to(device)
+    critic_dtype = next(critic_base.parameters()).dtype
+    value_head = build_value_head(hidden, critic_dtype).to(device)
     critic_base = critic_base.to(device)
 
     def _per_token_logp(mdl, ids, plen):
@@ -116,10 +169,15 @@ def run(cfg: StageConfig) -> None:
         toks = ids[plen:]
         return torch.stack([logp[plen + j - 1, toks[j]] for j in range(len(toks))])
 
+    def _per_token_entropy(mdl, ids, plen):
+        logits = mdl(input_ids=ids.unsqueeze(0)).logits[0]
+        ent = token_entropies(logits)  # (L,)
+        return ent[plen - 1 : -1]  # 与 completion token 对齐（预测位置，同 _values）
+
     def _values(ids, plen):
         out = critic_base(input_ids=ids.unsqueeze(0), output_hidden_states=True)
         h = out.hidden_states[-1][0]  # (L, H)
-        v = value_head(h).squeeze(-1)  # 位置 t 的值 ~ 预测 token t 前的状态
+        v = values_from_hidden(h, value_head)  # 位置 t 的值 ~ 预测 token t 前的状态
         return v[plen - 1 : -1]  # 与 completion token 对齐（预测位置）
 
     pol_params = [p for p in policy.parameters() if p.requires_grad]
@@ -211,7 +269,7 @@ def run(cfg: StageConfig) -> None:
             policy.train()
             critic_base.train()
             for _ in range(ppo_epochs):
-                ploss_sum, vloss_sum = 0.0, 0.0
+                ploss_sum, vloss_sum, ent_sum = 0.0, 0.0, 0.0
                 for s in seqs:
                     logp = _per_token_logp(policy, s["ids"], s["plen"])
                     ratio = torch.exp(logp - s["old_logp"])
@@ -221,19 +279,29 @@ def run(cfg: StageConfig) -> None:
                     v = _values(s["ids"], s["plen"])
                     tgt = torch.tensor(s["returns"], dtype=torch.float32, device=device)
                     vloss = F.mse_loss(v, tgt)
+                    total = ploss + vf_coef * vloss
+                    if entropy_coef:
+                        # 熵奖励：当前 policy 在 completion 位置的分布熵，
+                        # 按 response token 平均后从 loss 中减去（鼓励探索）
+                        ent = _per_token_entropy(policy, s["ids"], s["plen"])
+                        total = total + entropy_bonus(ent, entropy_coef)
+                        ent_sum += float(ent.mean().detach())
                     opt_pol.zero_grad()
                     opt_critic.zero_grad()
-                    (ploss + vf_coef * vloss).backward()
+                    total.backward()
                     opt_pol.step()
                     opt_critic.step()
                     ploss_sum += float(ploss.detach())
                     vloss_sum += float(vloss.detach())
                 n = len(seqs)
             mean_r = sum(tot_r) / len(tot_r)
-            print(
+            msg = (
                 f"[mfschat][ppo] epoch {epoch + 1} step {step}: reward {mean_r:.3f}，"
                 f"policy_loss {ploss_sum / n:.4f}，value_loss {vloss_sum / n:.4f}"
             )
+            if entropy_coef:
+                msg += f"，entropy {ent_sum / n:.4f}（coef={entropy_coef}，熵奖励生效）"
+            print(msg)
 
     policy.save_pretrained(cfg.output_dir)
     tokenizer.save_pretrained(cfg.output_dir)

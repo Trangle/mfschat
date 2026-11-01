@@ -297,11 +297,14 @@ def run(cfg: StageConfig) -> None:
     print(f"[mfschat][sft] 样本数: {len(samples)} -> tokenized: {len(examples)}")
 
     if is_mm:
-        model = load_vlm(cfg.model_name_or_path, model_cfg)
+        model = load_vlm(cfg.model_name_or_path, model_cfg, cfg=cfg, train_cfg=train_cfg)
     else:
         model = load_causal_lm(
-            cfg.model_name_or_path, model_cfg, section(cfg, "parallel"),
-            cfg=cfg, train_cfg=train_cfg,
+            cfg.model_name_or_path,
+            model_cfg,
+            section(cfg, "parallel"),
+            cfg=cfg,
+            train_cfg=train_cfg,
         )
     model = maybe_apply_lora(model, cfg)
 

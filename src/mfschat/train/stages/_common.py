@@ -38,8 +38,11 @@ __all__ = [
     "maybe_apply_lora",
     "maybe_muon_optimizers",
     "msgs_to_dicts",
+    "promoted_model_cfg",
+    "resolve_load_torch_dtype",
     "sample_has_images",
     "make_groupwise_adapter",
+    "causal_lm_collator",
     "pack_to_blocks",
     "resolve_attn_implementation",
     "pack_tokenized",
@@ -368,7 +371,71 @@ def pack_to_blocks(examples: list[dict], max_length: int, pad_id: int) -> list[d
     return blocks
 
 
-# ---------------------------------------------------------------- 模型加载
+def causal_lm_collator(tokenizer):
+    """文本 causal LM 的变长 batch collator（保留数据集预置 labels）。
+
+    transformers 5.x 的 DataCollatorForLanguageModeling 会先让
+    tokenizer.pad 对整批 feature 的全部键做张量化；labels 是变长列表
+    时会在该步因长度不一致失败。更重要的是，它在 mlm=False 时还会
+    用 input_ids 克隆并覆写 labels，因而不能用于 PT 的 packing labels
+    或 SFT/RSFT 的 -100 mask labels。
+
+    本 collator 只按字段语义做右侧 padding：input 用 pad token、
+    labels 用 -100、attention_mask 用 0；position_ids 的补尾按独立段
+    从 0 重新计数（与 pack_to_blocks 的尾部 pad 语义一致）。已有 labels
+    的内容和顺序不做任何改写，因此训练目标与逐样本 tokenize 的结果
+    完全一致。
+    """
+    pad_id = getattr(tokenizer, "pad_token_id", None)
+    if pad_id is None:
+        pad_id = getattr(tokenizer, "eos_token_id", None)
+    if pad_id is None:
+        pad_id = 0
+
+    def collate(features: list[dict]) -> dict:
+        import torch
+
+        if not features:
+            raise ValueError("causal_lm_collator 收到空 batch")
+        max_len = max(len(f["input_ids"]) for f in features)
+        pad_values = {
+            "input_ids": pad_id,
+            "decoder_input_ids": pad_id,
+            "labels": -100,
+            "attention_mask": 0,
+            "token_type_ids": 0,
+            "position_ids": 0,
+        }
+        keys: list[str] = []
+        for feature in features:
+            for key in feature:
+                if key not in keys:
+                    keys.append(key)
+
+        batch: dict[str, Any] = {}
+        for key in keys:
+            values = [f.get(key) for f in features]
+            if all(isinstance(v, (int, float)) and not isinstance(v, bool) for v in values):
+                batch[key] = torch.tensor(values)
+                continue
+            if not all(isinstance(v, (list, tuple)) for v in values):
+                raise TypeError(f"causal_lm_collator 不支持字段 {key!r} 的值类型")
+            pad_value = pad_values.get(key, 0)
+            padded = []
+            for value in values:
+                seq = [int(x) for x in value]
+                n_pad = max_len - len(seq)
+                if key == "position_ids":
+                    # 尾部 pad 自成一段，位置从 0 起；不要续接上一段的位置。
+                    padded.append(seq + list(range(n_pad)))
+                else:
+                    padded.append(seq + [pad_value] * n_pad)
+            batch[key] = torch.tensor(padded, dtype=torch.long)
+        return batch
+
+    return collate
+
+
 # ------------------------------------------------------------ 注意力实现选择
 # FA 代际与 GPU 架构绑定：FA2 通用（Ampere 起）、FA3 仅 Hopper
 # （SM90：H100/H200）、FA4 仅 Blackwell（SM100+：B200/GB200）。
@@ -415,6 +482,21 @@ _CARD_ALIAS: dict[str, str] = {
 def _tf32_supported(_capability=None) -> bool:
     """TF32 matmul 需要 Ampere+（SM>=8）；Turing（T4）等老卡上开启会被
     TrainingArguments 拒绝。_capability 供测试注入（major, minor）。"""
+    import torch
+
+    if _capability is None:
+        if not torch.cuda.is_available():
+            return False
+        try:
+            _capability = torch.cuda.get_device_capability(0)
+        except Exception:
+            return False
+    return int(_capability[0]) >= 8
+
+
+def _bf16_supported(_capability=None) -> bool:
+    """bf16 matmul 需要 Ampere+（SM>=8）；Turing（T4）上 bf16 张量进
+    gemm 会被 CUDA 拒绝。_capability 供测试注入（major, minor）。"""
     import torch
 
     if _capability is None:
@@ -500,15 +582,23 @@ def resolve_attn_implementation(value, _capability=None, _available=None) -> str
     return value
 
 
-def _resolve_dtype(dtype_str: str):
+def _resolve_dtype(dtype_str: str, _capability=None):
     import torch
 
     mapping = {"float32": torch.float32, "float16": torch.float16, "bfloat16": torch.bfloat16}
     dt = mapping.get(dtype_str, torch.bfloat16)
-    if not torch.cuda.is_available() and dt in (torch.float16, torch.bfloat16):
+    if dt not in (torch.float16, torch.bfloat16):
+        return dt
+    if _capability is None and not torch.cuda.is_available():
         # CPU 上半精度不可用/极慢，降级 float32 并明示
         print(f"[mfschat] 无 GPU，dtype {dtype_str} 降级为 float32（CPU 训练）")
         return torch.float32
+    if dt is torch.bfloat16 and not _bf16_supported(_capability):
+        # bf16 gemm 需 SM>=8；T4 等 Turing 卡上 bf16 权重/隐状态进 matmul
+        # 直接 RuntimeError（2026-10-30 Colab v9 OPD 实测：老师按 config
+        # 原生 bf16 加载，蒸馏 divergence 的 gemm 被拒），降级 fp16 并明示
+        print(f"[mfschat] 设备不支持 bf16（SM<8），dtype {dtype_str} 降级为 float16")
+        return torch.float16
     return dt
 
 
@@ -524,17 +614,93 @@ def load_tokenizer(model_id: str, model_cfg: dict):
     return tok
 
 
+def _promoted_model_cfg(
+    model_cfg: dict, cfg, train_cfg: dict | None, *, frozen: bool = False
+) -> dict:
+    """按 train_precision 配方提升加载 dtype，返回（可能复制的）model_cfg。
+
+    判定只此一处来源（train_precision）：全参 + float16 + 纯 Trainer 时
+    提升为 float32 主权重（AMP fp16 由 build_training_args 打开）。
+    cfg 为 None（旧调用）时原样返回，保持兼容。
+
+    frozen=True 时跳过提升：冻结拷贝（anchor/ref/teacher）只做推理，
+    不需要 fp32 主权重；提升对它们纯属浪费主机内存——2026-10-31
+    Colab v9b 实测，自有循环 stage 的多份 fp32 拷贝（0.5B ≈ 2GB/份）
+    叠加梯度与 Adam 状态把 12.7GB 免费档 RAM 顶爆，ppo/rlcd/rlcd2
+    均被 OOM killer 杀（rc=137）。冻结拷贝的数值路径另有
+    sanitize_logits / stable_* 护栏，fp16 足够。
+    """
+    if cfg is None or frozen:
+        return model_cfg
+    load_dtype, _ = train_precision(cfg, train_cfg or {})
+    if load_dtype != model_cfg.get("dtype", "bfloat16"):
+        return {**model_cfg, "dtype": load_dtype}
+    return model_cfg
+
+
+# 公开别名：不走 load_causal_lm/load_vlm 的自有加载器（rm/critic 的
+# 序列分类头、embed/embed_mm 的编码塔）也必须走同一提升口径，否则它们
+# 按 yaml 原始 dtype 加载出 fp16 权重，再撞上 build_training_args 按
+# 配方打开的 AMP fp16 + GradScaler（2026-10-30 Colab v9：12 个 stage
+# 同因报 Attempting to unscale FP16 gradients）。
+promoted_model_cfg = _promoted_model_cfg
+
+
+def resolve_load_torch_dtype(cfg, train_cfg: dict | None = None, *, frozen: bool = False):
+    """按 train_precision 配方解析实际加载用的 torch dtype。
+
+    供自有加载路径共用（embed/embed_mm 的 AutoModel 塔等），保证「加载
+    dtype」与 build_training_args 的 AMP 标志永远出自同一配方：全参 +
+    float16 + 纯 Trainer 时返回 float32（主权重），其余按 yaml 原样
+    （再经 _resolve_dtype 的 CPU 半精度降级）。
+
+    frozen=True 时跳过配方提升，直接按 yaml 的 model.dtype 解析（仍经
+    _resolve_dtype 的设备能力门，如 SM<8 时 bf16 降 fp16）：冻结拷贝
+    只做推理，不占 fp32 主权重的主机内存（见 _promoted_model_cfg）。
+    """
+    if frozen:
+        dtype_str = "bfloat16"
+        if cfg is not None:
+            dtype_str = section(cfg, "model").get("dtype", "bfloat16")
+        return _resolve_dtype(dtype_str)
+    load_dtype, _ = train_precision(cfg, train_cfg or {})
+    return _resolve_dtype(load_dtype)
+
+
+def match_frozen_dtype(model, cfg, train_cfg: dict | None = None):
+    """把 deepcopy 得到的冻结拷贝回铸到冻结加载 dtype（跳过 fp32 提升）。
+
+    ppo 的 ref、async_grpo 的 KL ref 等冻结拷贝若从已提升的训练模型
+    deepcopy 而来，会白白多占一份 fp32 主权重（0.5B ≈ 2GB 主机 RAM；
+    2026-10-31 Colab v9b 自有循环 stage 被 OOM killer 杀的构成之一）。
+    冻结拷贝只做 logp/读出推理，按 yaml 原始 dtype 足够（数值路径有
+    sanitize/stable 护栏）。dtype 已一致时原样返回。
+    """
+    target = resolve_load_torch_dtype(cfg, train_cfg, frozen=True)
+    cur = next(model.parameters()).dtype
+    if cur != target:
+        print(f"[mfschat] 冻结拷贝回铸 dtype：{cur} -> {target}（跳过 fp32 提升，省主机内存）")
+        model = model.to(target)
+    return model
+
+
 def load_causal_lm(
     model_id: str,
     model_cfg: dict,
     parallel_cfg: dict | None = None,
     cfg=None,
     train_cfg: dict | None = None,
+    *,
+    frozen: bool = False,
 ):
     """加载 causal LM；attn_implementation 自动降级：指定值 -> sdpa -> eager.
 
      parallel_cfg.ulysses_sp_size > 1 时，先注册 DeepSpeed Ulysses attention
     （必须在 from_pretrained 之前；需要 GPU + torch.distributed 已初始化）。
+
+    frozen=True 表示冻结拷贝（anchor/ref/teacher，只推理）：跳过
+    train_precision 的 fp32 提升、按 yaml dtype 加载，省一半主机内存
+    （见 _promoted_model_cfg 的 v9b OOM 注记）。训练拷贝保持默认。
     """
     from transformers import AutoModelForCausalLM
 
@@ -551,10 +717,7 @@ def load_causal_lm(
             attn_implementation="sdpa",
         )
 
-    if cfg is not None:
-        load_dtype, _ = train_precision(cfg, train_cfg or {})
-        if load_dtype != model_cfg.get("dtype", "bfloat16"):
-            model_cfg = {**model_cfg, "dtype": load_dtype}
+    model_cfg = _promoted_model_cfg(model_cfg, cfg, train_cfg, frozen=frozen)
 
     dtype = _resolve_dtype(model_cfg.get("dtype", "bfloat16"))
     attn_raw = model_cfg.get("attn_implementation", "auto")
@@ -581,9 +744,19 @@ def load_causal_lm(
     raise RuntimeError("模型加载失败，sdpa/eager 均不可用")
 
 
-def load_vlm(model_id: str, model_cfg: dict):
-    """加载视觉-语言模型；auto_class 可指定 transformers 类名."""
+def load_vlm(
+    model_id: str, model_cfg: dict, cfg=None, train_cfg: dict | None = None, *, frozen: bool = False
+):
+    """加载视觉-语言模型；auto_class 可指定 transformers 类名.
+
+    cfg/train_cfg 传入时与 load_causal_lm 同口径走 train_precision 配方：
+    全参 + float16 + 纯 Trainer 提升为 fp32 主权重 + AMP fp16，避免纯
+    fp16 无 loss scaling 的 AdamW 发散出全 NaN 权重；旧调用（不传 cfg）
+    行为不变。frozen=True 同 load_causal_lm：冻结拷贝跳过提升。
+    """
     from transformers import AutoModelForCausalLM
+
+    model_cfg = _promoted_model_cfg(model_cfg, cfg, train_cfg, frozen=frozen)
 
     dtype = _resolve_dtype(model_cfg.get("dtype", "bfloat16"))
     base = dict(
@@ -939,15 +1112,21 @@ def train_with_resume(trainer, cfg, train_cfg: dict):
     return trainer.train()
 
 
-def _amp_flags(dtype_str: str, cuda: bool, has_ds: bool, backend: str) -> tuple[bool, bool]:
+def _amp_flags(
+    dtype_str: str, cuda: bool, has_ds: bool, backend: str, _bf16_ok: bool | None = None
+) -> tuple[bool, bool]:
     """由模型 dtype 推导 TrainingArguments 的 (bf16, fp16) AMP 开关。
 
     权重已按 dtype 加载：bf16 无 scaler，AMP 开着无冲突；fp16 的 AMP 带
     GradScaler，会对 fp16 梯度 unscale 直接报错（Attempting to unscale FP16
     gradients），故纯 Trainer 路径关掉（纯 fp16 训练）。DeepSpeed/FSDP2 有
     各自的精度管理，不受此影响，保持原行为。
+
+    _bf16_ok=False（SM<8，如 T4）时关掉 bf16 AMP：与 _resolve_dtype 的
+    加载降级同口径，否则权重降 fp16 而 autocast 仍产 bf16 激活、同类
+    gemm 拒绝换个位置再现。None 表示不门控（保持纯逻辑默认）。
     """
-    use_bf16 = dtype_str == "bfloat16" and cuda
+    use_bf16 = dtype_str == "bfloat16" and cuda and _bf16_ok is not False
     use_fp16 = dtype_str == "float16" and cuda and (has_ds or backend == "fsdp2")
     return use_bf16, use_fp16
 
@@ -990,7 +1169,9 @@ def make_stable_ce_trainer(**kwargs):
             labels = inputs.get("labels")
             if labels is None:
                 return super().compute_loss(
-                    model, inputs, return_outputs=return_outputs,
+                    model,
+                    inputs,
+                    return_outputs=return_outputs,
                     num_items_in_batch=num_items_in_batch,
                 )
             fwd = {k: v for k, v in inputs.items() if k != "labels"}
@@ -1004,6 +1185,68 @@ def make_stable_ce_trainer(**kwargs):
     return _StableCETrainer(**kwargs)
 
 
+_SANITIZE_WARNS: dict[str, int] = {}
+
+
+def sanitize_logits(logits, *, tag: str = "logits"):
+    """采样/读出前的 logits 数值护栏：升 fp32 + 非有限值处理（带告警）。
+
+    纯 fp16 前向（T4 等机器上小模型常见）在个别位置会吐 NaN/+inf
+    logits；下游 softmax/multinomial 遇到整行 NaN/+inf 会抛
+    RuntimeError（2026-10-30 Colab v9 rlcd/rlcd2 首个采样步实测）。
+    处理口径：NaN -> -inf（该 token 无可用偏好信息，不可采样），
+    +inf -> 本行最大有限值（保留「模型笃定」语义且不溢出），整行无
+    有限值 -> 整行置 0（均匀分布兜底）。每次实际修正都打印告警
+    （每 tag 至多 5 次），不静默吞。
+    """
+    import torch
+
+    x = logits.float()
+    nan_mask = torch.isnan(x)
+    posinf_mask = torch.isinf(x) & (x > 0)
+    n_bad = int(nan_mask.sum()) + int(posinf_mask.sum())
+    fixed = x.clone()
+    if bool(posinf_mask.any()):
+        finite = torch.where(torch.isfinite(x), x, torch.full_like(x, float("-inf")))
+        row_max = finite.max(dim=-1, keepdim=True).values
+        row_max = torch.where(torch.isfinite(row_max), row_max, torch.zeros_like(row_max))
+        fixed = torch.where(posinf_mask, row_max.expand_as(fixed), fixed)
+    if bool(nan_mask.any()):
+        fixed = torch.where(nan_mask, torch.full_like(fixed, float("-inf")), fixed)
+    empty = ~torch.isfinite(fixed).any(dim=-1)
+    n_empty = int(empty.sum())
+    if n_empty:
+        fixed[empty] = 0.0
+    if n_bad or n_empty:
+        _SANITIZE_WARNS[tag] = _SANITIZE_WARNS.get(tag, 0) + 1
+        if _SANITIZE_WARNS[tag] <= 5:
+            print(
+                f"[mfschat][{tag}] logits 非有限值已护栏处理："
+                f"NaN/+inf {n_bad} 处、整行兜底 {n_empty} 行"
+                "（NaN->-inf，+inf->行内最大有限值）"
+            )
+    return fixed
+
+
+def make_sampling_processor():
+    """generate(do_sample=True) 的采样护栏 LogitsProcessor。
+
+    transformers 的 _sample 对经 warper 的 scores 直接 softmax +
+    multinomial；库自带 InfNanRemoveLogitsProcessor 只在
+    generation_config.remove_invalid_values=True 时才进链（默认
+    关），且静默改值。本处理器在采样 softmax 之前调用
+    sanitize_logits（fp32 + 非有限处理 + 告警），保证喂给
+    multinomial 的概率行有限、非负。
+    """
+    from transformers.generation import LogitsProcessor
+
+    class _SamplingGuard(LogitsProcessor):
+        def __call__(self, input_ids, scores):
+            return sanitize_logits(scores, tag="sampling")
+
+    return _SamplingGuard()
+
+
 def build_training_args(cfg, train_cfg: dict, **overrides):
     """构造 transformers.TrainingArguments（签名过滤，版本兼容）。"""
     import torch
@@ -1015,7 +1258,11 @@ def build_training_args(cfg, train_cfg: dict, **overrides):
     backend = parallel_cfg.get("backend", "deepspeed")
     ds_config = build_ds_config(parallel_cfg, dtype_str, train_cfg)
     use_bf16, use_fp16 = _amp_flags(
-        dtype_str, torch.cuda.is_available(), bool(ds_config), backend
+        dtype_str,
+        torch.cuda.is_available(),
+        bool(ds_config),
+        backend,
+        _bf16_ok=_bf16_supported(),
     )
     _, amp_fp16 = train_precision(cfg, train_cfg)
     if amp_fp16 and torch.cuda.is_available():

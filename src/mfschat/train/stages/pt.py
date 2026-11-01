@@ -15,6 +15,7 @@ from __future__ import annotations
 
 from ._common import (
     build_training_args,
+    causal_lm_collator,
     load_causal_lm,
     load_samples,
     load_tokenizer,
@@ -43,7 +44,6 @@ def _tokenize_pretrain(samples, tokenizer, max_length: int) -> list[dict]:
 @register_stage("pt")
 def run(cfg: StageConfig) -> None:
     from datasets import Dataset
-    from transformers import DataCollatorForLanguageModeling
 
     data_cfg = section(cfg, "data")
     model_cfg = section(cfg, "model")
@@ -64,8 +64,11 @@ def run(cfg: StageConfig) -> None:
     print(f"[mfschat][pt] 块数: {len(examples)}，token 总数: {n_tok}")
 
     model = load_causal_lm(
-        cfg.model_name_or_path, model_cfg, section(cfg, "parallel"),
-        cfg=cfg, train_cfg=train_cfg,
+        cfg.model_name_or_path,
+        model_cfg,
+        section(cfg, "parallel"),
+        cfg=cfg,
+        train_cfg=train_cfg,
     )
     model = maybe_apply_lora(model, cfg)
 
@@ -74,7 +77,7 @@ def run(cfg: StageConfig) -> None:
         model=model,
         args=args,
         train_dataset=Dataset.from_list(examples),
-        data_collator=DataCollatorForLanguageModeling(tokenizer, mlm=False),
+        data_collator=causal_lm_collator(tokenizer),
         processing_class=tokenizer,
     )
     train_with_resume(trainer, cfg, train_cfg)

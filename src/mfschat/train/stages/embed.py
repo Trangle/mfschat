@@ -11,6 +11,7 @@ from ._common import (
     load_samples,
     load_tokenizer,
     maybe_muon_optimizers,
+    resolve_load_torch_dtype,
     section,
     train_with_resume,
 )
@@ -122,6 +123,9 @@ def run(cfg: StageConfig) -> None:
         pooling=embed_cfg.get("pooling", "mean"),
         projection_dim=embed_cfg.get("projection_dim"),
         trust_remote_code=section(cfg, "model").get("trust_remote_code", True),
+        # 加载 dtype 与 AMP 标志同出 train_precision 配方（全参 fp16 时
+        # fp32 主权重 + AMP fp16），不再用 checkpoint 的原生 dtype 裸奔
+        dtype=resolve_load_torch_dtype(cfg, train_cfg),
     )
 
     args = build_training_args(cfg, train_cfg)

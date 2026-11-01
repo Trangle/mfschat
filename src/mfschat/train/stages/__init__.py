@@ -2,6 +2,8 @@
 
 from . import (
     async_grpo,
+    cpo,
+    critic,
     decision,
     dpo,
     embed,
@@ -28,6 +30,8 @@ __all__ = [
     "STAGE_REGISTRY",
     "StageConfig",
     "async_grpo",
+    "cpo",
+    "critic",
     "decision",
     "rlcd",
     "rlcd2",

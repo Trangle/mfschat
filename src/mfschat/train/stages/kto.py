@@ -53,7 +53,9 @@ def run(cfg: StageConfig) -> None:
     n_pos = sum(1 for r in rows if r["label"])
     print(f"[mfschat][kto] 样本数: {len(rows)}（正例 {n_pos}，负例 {len(rows) - n_pos}）")
 
-    model = load_causal_lm(cfg.model_name_or_path, model_cfg, section(cfg, "parallel"))
+    model = load_causal_lm(
+        cfg.model_name_or_path, model_cfg, section(cfg, "parallel"), cfg=cfg, train_cfg=train_cfg
+    )
     model = maybe_apply_lora(model, cfg)
 
     base_args = build_training_args(cfg, train_cfg)

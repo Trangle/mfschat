@@ -24,13 +24,15 @@ def clip_loss(a, b, temperature: float = 0.05):
     )
 
 
-def build_tower(model_name_or_path: str, modality: str, trust_remote_code: bool = True):
+def build_tower(model_name_or_path: str, modality: str, trust_remote_code: bool = True, dtype=None):
     """构造单塔编码函数所需的 backbone（AutoModel）。"""
     from transformers import AutoModel
 
     if modality not in MODALITIES:
         raise ValueError(f"未知模态 {modality!r}，可选 {MODALITIES}")
-    return AutoModel.from_pretrained(model_name_or_path, trust_remote_code=trust_remote_code)
+    return AutoModel.from_pretrained(
+        model_name_or_path, trust_remote_code=trust_remote_code, dtype=dtype
+    )
 
 
 def build_dual_tower(
@@ -40,20 +42,36 @@ def build_dual_tower(
     modality_b: str,
     shared_dim: int | None = None,
     trust_remote_code: bool = True,
+    dtype=None,
 ):
     """构造双塔模型（nn.Module）：encode_a(batch) / encode_b(batch) -> (B, D)。"""
+    import torch
     import torch.nn as nn
     import torch.nn.functional as F
 
-    backbone_a = build_tower(model_a, modality_a, trust_remote_code)
-    backbone_b = build_tower(model_b, modality_b, trust_remote_code)
+    backbone_a = build_tower(model_a, modality_a, trust_remote_code, dtype=dtype)
+    backbone_b = build_tower(model_b, modality_b, trust_remote_code, dtype=dtype)
+    # 构造边界统一 dtype：目标 = dtype 参数（torch.dtype 时），否则取
+    # 塔 A 的参数 dtype。投影头若保持 nn.Linear 默认 fp32、或任一塔未
+    # 按 dtype 加载（dtype 缺省时各按 config 原生 dtype），都会在 proj /
+    # 跨塔 matmul 处相撞，故两塔与两投影头在此一并对齐，不留给 loss 现场。
+    target = dtype if isinstance(dtype, torch.dtype) else next(backbone_a.parameters()).dtype
+    backbone_a.to(target)
+    backbone_b.to(target)
     dim_a = backbone_a.config.hidden_size
     dim_b = backbone_b.config.hidden_size
     shared = shared_dim or max(dim_a, dim_b)
-    proj_a = nn.Linear(dim_a, shared) if dim_a != shared else nn.Identity()
-    proj_b = nn.Linear(dim_b, shared) if dim_b != shared else nn.Identity()
+    proj_a = nn.Linear(dim_a, shared, dtype=target) if dim_a != shared else nn.Identity()
+    proj_b = nn.Linear(dim_b, shared, dtype=target) if dim_b != shared else nn.Identity()
 
     def _encode(backbone, proj, modality, batch):
+        # 浮点输入（pixel_values / input_values，collator 恒产 fp32）在
+        # 塔入口按骨干 dtype 对齐，避免 conv/linear 在塔内第一层相撞
+        pdt = next(backbone.parameters()).dtype
+        for key in ("pixel_values", "input_values"):
+            t = batch.get(key)
+            if t is not None and t.is_floating_point() and t.dtype != pdt:
+                batch = {**batch, key: t.to(pdt)}
         if modality == "text":
             out = backbone(input_ids=batch["input_ids"], attention_mask=batch["attention_mask"])
             h = out.last_hidden_state if hasattr(out, "last_hidden_state") else out[0]

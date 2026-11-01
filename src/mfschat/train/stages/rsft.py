@@ -18,8 +18,8 @@ p1（给定 reasoning trace 后的分布），p1 只有在模型会产出 trace�
    无 trace 的题跳过并计数打印——没有 trace 就没有 p1，硬凑无意义。
 
 实现：复用 sft stage 的同一套基础设施（_common.tokenize_sft_example
-的精确切分 labels mask、DataCollatorForLanguageModeling、
-build_training_args、train_with_resume），不另起训练栈。
+的精确切分 labels mask、_common.causal_lm_collator 的保留 labels
+变长 padding、build_training_args、train_with_resume），不另起训练栈。
 
 cfg.extra 参数（-> 默认值）：
     rsft.marker: str -> "Answer:"（与 rlcd stage 的读出标记一致）
@@ -34,6 +34,7 @@ import string
 
 from ._common import (
     build_training_args,
+    causal_lm_collator,
     load_causal_lm,
     load_samples,
     load_tokenizer,
@@ -104,7 +105,7 @@ def reasoning_messages(samples, marker: str = "Answer:") -> tuple[list[list[dict
 @register_stage("rsft")
 def run(cfg: StageConfig) -> None:
     from datasets import Dataset
-    from transformers import DataCollatorForLanguageModeling, Trainer
+    from transformers import Trainer
 
     data_cfg = section(cfg, "data")
     model_cfg = section(cfg, "model")
@@ -138,14 +139,16 @@ def run(cfg: StageConfig) -> None:
         raise ValueError("tokenize 后无有效样本")
     print(f"[mfschat][rsft] tokenized: {len(examples)}")
 
-    model = load_causal_lm(cfg.model_name_or_path, model_cfg, section(cfg, "parallel"))
+    model = load_causal_lm(
+        cfg.model_name_or_path, model_cfg, section(cfg, "parallel"), cfg=cfg, train_cfg=train_cfg
+    )
     model = maybe_apply_lora(model, cfg)
     args = build_training_args(cfg, train_cfg)
     trainer = Trainer(
         model=model,
         args=args,
         train_dataset=Dataset.from_list(examples),
-        data_collator=DataCollatorForLanguageModeling(tokenizer, mlm=False),
+        data_collator=causal_lm_collator(tokenizer),
         processing_class=tokenizer,
         **maybe_muon_optimizers(model, train_cfg),
     )

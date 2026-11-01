@@ -65,8 +65,24 @@ def run(cfg: StageConfig) -> None:
         prompts.append(tokenizer.decode(ids, skip_special_tokens=False))
     print(f"[mfschat][opd] prompt 数: {len(prompts)}, teacher: {teacher_path}")
 
-    model = load_causal_lm(cfg.model_name_or_path, model_cfg, section(cfg, "parallel"))
+    model = load_causal_lm(
+        cfg.model_name_or_path, model_cfg, section(cfg, "parallel"), cfg=cfg, train_cfg=train_cfg
+    )
     model = maybe_apply_lora(model, cfg)
+    # 老师也在 stage 侧加载：此前以路径字符串交 TRL 自行加载，dtype
+    # 游离于配方外——原生 bf16 权重在 T4（SM7.5）上先撞 bf16 GEMM 不
+    # 支持（2026-10-30 Colab v9 实测）。frozen=True：老师只做推理，
+    # 跳过 fp32 提升（省主机内存），但仍经 _resolve_dtype 的设备能力
+    # 门解析 yaml dtype，不会落回检查点原生 bf16。
+    teacher = load_causal_lm(
+        teacher_path,
+        model_cfg,
+        section(cfg, "parallel"),
+        cfg=cfg,
+        train_cfg=train_cfg,
+        frozen=True,
+    )
+    teacher.eval()
 
     base_args = build_training_args(cfg, train_cfg)
     distill_kwargs = dict(
@@ -85,7 +101,7 @@ def run(cfg: StageConfig) -> None:
 
     trainer = DistillationTrainer(
         model=model,
-        teacher_model=teacher_path,
+        teacher_model=teacher,
         args=args,
         train_dataset=Dataset.from_list([{"prompt": p} for p in prompts]),
         processing_class=tokenizer,

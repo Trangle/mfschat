@@ -40,6 +40,7 @@ __all__ = [
     "msgs_to_dicts",
     "promoted_model_cfg",
     "resolve_load_torch_dtype",
+    "resolve_train_device",
     "sample_has_images",
     "make_groupwise_adapter",
     "causal_lm_collator",
@@ -670,8 +671,9 @@ def resolve_load_torch_dtype(cfg, train_cfg: dict | None = None, *, frozen: bool
 def match_frozen_dtype(model, cfg, train_cfg: dict | None = None):
     """把 deepcopy 得到的冻结拷贝回铸到冻结加载 dtype（跳过 fp32 提升）。
 
-    ppo 的 ref、async_grpo 的 KL ref 等冻结拷贝若从已提升的训练模型
-    deepcopy 而来，会白白多占一份 fp32 主权重（0.5B ≈ 2GB 主机 RAM；
+    ppo 的 ref、async_grpo 的 KL ref 与 HF rollout 副本、treeopsd 的
+    behavior 快照等冻结拷贝若从已提升的训练模型 deepcopy 而来，会白白
+    多占一份 fp32 主权重（0.5B ≈ 2GB 主机 RAM；
     2026-10-31 Colab v9b 自有循环 stage 被 OOM killer 杀的构成之一）。
     冻结拷贝只做 logp/读出推理，按 yaml 原始 dtype 足够（数值路径有
     sanitize/stable 护栏）。dtype 已一致时原样返回。
@@ -682,6 +684,40 @@ def match_frozen_dtype(model, cfg, train_cfg: dict | None = None):
         print(f"[mfschat] 冻结拷贝回铸 dtype：{cur} -> {target}（跳过 fp32 提升，省主机内存）")
         model = model.to(target)
     return model
+
+
+def resolve_train_device(cfg=None, _cuda_available: bool | None = None):
+    """自有循环 stage（ppo/rlcd/rlcd2/treeopsd 等手写循环）的统一训练设备。
+
+    这些 stage 不走 HF Trainer，此前从未放置模型：device 恒从已加载
+    模型的参数推导，而 load_* 从不 .to()，于是模型全程驻留 CPU、
+    GPU 空转（2026-11-01 Colab v9d 实测：rlcd2 在 T4 机器上纯 CPU
+    跑了 2074s）。stage 应在加载后用本函数定设备、把全部模型拷贝
+    （policy/critic/ref/anchor/behavior）都 .to(device)，循环内张量
+    按同一 device 创建/搬运。
+
+    口径：
+    - CUDA 可用 -> cuda（torchrun 多卡时按 LOCAL_RANK 选本进程的卡）；
+    - CUDA 不可用 -> cpu，与历史行为完全一致；
+    - parallel.backend 指定了 GPU 后端（deepspeed/fsdp2/megatron）
+      但 CUDA 不可用时，打印明示后回退 CPU——手写循环本身不依赖
+      后端，不因配置里写了 GPU 后端就在无卡机器上报错。
+
+    _cuda_available 仅供单测注入（与 resolve_attn_implementation 的
+    _capability/_available 同风格）。
+    """
+    import torch
+
+    if _cuda_available is None:
+        _cuda_available = torch.cuda.is_available()
+    if _cuda_available:
+        local_rank = int(os.environ.get("LOCAL_RANK", "0") or 0)
+        return torch.device("cuda", local_rank)
+    if cfg is not None:
+        backend = str(section(cfg, "parallel").get("backend", "") or "").lower()
+        if backend in ("deepspeed", "fsdp2", "megatron"):
+            print(f"[mfschat] parallel.backend={backend} 但 CUDA 不可用，自有循环 stage 回退 CPU")
+    return torch.device("cpu")
 
 
 def load_causal_lm(

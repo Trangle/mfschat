@@ -457,3 +457,92 @@ def test_ppo_critic_honors_lora_config():
             if node.args and isinstance(node.args[0], ast.Name):
                 targets.add(node.args[0].id)
     assert {"policy", "critic_base"} <= targets, f"maybe_apply_lora 目标: {targets}"
+
+
+# ------------------------------------------ v9d 后：deepcopy 拷贝点全审计
+def _deepcopy_assigned_names(tree: ast.Module) -> set[str]:
+    """收集 `name = ...deepcopy(...)...` 赋值目标名（含
+    copy.deepcopy(policy).eval() 这类链式形态）。"""
+    out = set()
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Assign):
+            continue
+        has_deepcopy = any(
+            isinstance(n, ast.Call)
+            and isinstance(n.func, ast.Attribute)
+            and n.func.attr == "deepcopy"
+            for n in ast.walk(node.value)
+        )
+        if has_deepcopy:
+            for tgt in node.targets:
+                if isinstance(tgt, ast.Name):
+                    out.add(tgt.id)
+    return out
+
+
+def _downcast_names(tree: ast.Module) -> set[str]:
+    """收集 match_frozen_dtype(<name>, ...) 第一参数名集合。"""
+    out = set()
+    for call in _calls(tree, "match_frozen_dtype"):
+        if call.args and isinstance(call.args[0], ast.Name):
+            out.add(call.args[0].id)
+    return out
+
+
+def test_all_stage_deepcopy_copies_are_downcast():
+    """全 stage 审计守卫：凡 deepcopy 出的模型拷贝，必须在同文件内经
+    match_frozen_dtype 回铸——冻结拷贝不许带着 fp32 提升过日子
+    （v9b rc=137 的同形态潜伏项就藏在这种漏网拷贝里）。以后新加
+    deepcopy 点而漏回铸，本测试直接红。"""
+    offenders = {}
+    for path in sorted(STAGES_DIR.glob("*.py")):
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        missing = _deepcopy_assigned_names(tree) - _downcast_names(tree)
+        if missing:
+            offenders[path.name] = sorted(missing)
+    assert not offenders, f"deepcopy 拷贝未回铸：{offenders}"
+
+
+@pytest.mark.parametrize(
+    ("stage", "target"),
+    [
+        ("treeopsd", "behavior"),  # 行为策略冻结快照（本批收口）
+        ("async_grpo", "rollout_model"),  # HF 后端 rollout 副本（本批收口）
+        ("async_grpo", "ref"),  # KL 参考（既有）
+        ("ppo", "ref"),  # PPO 参考（既有）
+    ],
+)
+def test_deepcopy_points_are_downcast(stage, target):
+    """逐个点名断言：deepcopy 目标必须同时出现在回铸名单里。"""
+    tree = _parse(stage)
+    assert target in _deepcopy_assigned_names(tree), f"{stage}: 未找到 deepcopy 到 {target}"
+    assert target in _downcast_names(tree), f"{stage}: {target} 未经 match_frozen_dtype 回铸"
+
+
+def test_hf_backend_sync_keeps_frozen_dtype(monkeypatch):
+    """HFBackend.sync_from 的契约：它以 load_state_dict 把 fp32 policy
+    同步进 rollout 副本——副本先回铸 fp16 后，同步仍成立（load_state_
+    dict 跨 dtype 拷贝、目标 dtype 不变、数值跟随源 cast 向下）。"""
+    import copy
+
+    import torch
+
+    from mfschat.train.stages import _common
+
+    mapping = {
+        "float16": torch.float16,
+        "float32": torch.float32,
+        "bfloat16": torch.bfloat16,
+    }
+    monkeypatch.setattr(_common, "_resolve_dtype", lambda s: mapping[s])
+
+    torch.manual_seed(0)
+    policy = torch.nn.Linear(4, 4)  # fp32（模拟已提升的训练模型）
+    rollout = _common.match_frozen_dtype(copy.deepcopy(policy), _stage_cfg(), {})
+    assert next(rollout.parameters()).dtype is torch.float16
+
+    with torch.no_grad():
+        policy.weight.add_(1.0)  # 训练侧权重变化后同步
+    rollout.load_state_dict(policy.state_dict())  # = HFBackend.sync_from 的动作
+    assert next(rollout.parameters()).dtype is torch.float16
+    assert torch.allclose(rollout.weight.float(), policy.weight, atol=1e-3)

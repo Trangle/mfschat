@@ -563,6 +563,12 @@ def run(cfg: StageConfig) -> None:
         )
     elif backend_name == "hf":
         rollout_model = copy.deepcopy(policy)
+        # rollout 副本只做生成（HFBackend 全程 no_grad、logp 出口
+        # .float()），权重由 sync_from 周期性从 policy 同步
+        # （load_state_dict 跨 dtype 拷贝，回铸不影响同步）：回铸到
+        # 冻结 dtype（fp16），免占一份 fp32 主权重的主机内存
+        # （同 KL ref 口径，v9b rc=137 的同形态潜伏项）
+        rollout_model = match_frozen_dtype(rollout_model, cfg, train_cfg)
         backend = HFBackend(rollout_model, tokenizer)
     elif backend_name == "vllm":
         backend = VllmBackend(cfg.model_name_or_path)  # 已实现，未真机验证（需 GPU）

@@ -21,7 +21,9 @@ from ._common import (
     load_causal_lm,
     load_samples,
     load_tokenizer,
+    match_frozen_dtype,
     maybe_apply_lora,
+    resolve_train_device,
     section,
 )
 from .base import StageConfig, register_stage
@@ -138,13 +140,22 @@ def run(cfg: StageConfig) -> None:
         cfg.model_name_or_path, model_cfg, section(cfg, "parallel"), cfg=cfg, train_cfg=train_cfg
     )
     model = maybe_apply_lora(model, cfg)
-    device = next(model.parameters()).device
+    # 设备放置：手写循环不走 Trainer，此前从未 .to()、模型全程驻留
+    # CPU（GPU 空转）；behavior 由下方 deepcopy 继承设备，
+    # match_frozen_dtype 只改 dtype 不动设备
+    device = resolve_train_device(cfg)
+    model = model.to(device)
 
     import copy
 
     behavior = copy.deepcopy(model).eval()
     for p in behavior.parameters():
         p.requires_grad_(False)
+    # behavior 是从已提升的训练模型 deepcopy 来的冻结快照：回铸到冻结
+    # dtype（fp16），免占一份 fp32 主权重的主机内存（同 ppo ref 口径，
+    # v9b rc=137 的同形态潜伏项）；它只在 no_grad 下算 s_old，
+    # _turn_stats 的 logp 出口已 .float()，数值不变
+    behavior = match_frozen_dtype(behavior, cfg, train_cfg)
 
     def _turn_stats(mdl, ctx_ids, turn_ids):
         """该轮逐 token 平均 logp（在 context+turn 上）。"""

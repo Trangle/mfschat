@@ -44,6 +44,7 @@ from ._common import (
     load_tokenizer,
     make_sampling_processor,
     maybe_apply_lora,
+    resolve_train_device,
     sanitize_logits,
     section,
 )
@@ -123,7 +124,10 @@ def run(cfg: StageConfig) -> None:
         cfg.model_name_or_path, model_cfg, section(cfg, "parallel"), cfg=cfg, train_cfg=train_cfg
     )
     model = maybe_apply_lora(model, cfg)
-    device = next(model.parameters()).device
+    # 设备放置：手写循环不走 Trainer，此前从未 .to()、模型全程驻留
+    # CPU（GPU 空转）；anchor 在下方加载后同样 .to(device)
+    device = resolve_train_device(cfg)
+    model = model.to(device)
 
     anchor = None
     if stage_no == 2:
@@ -138,6 +142,7 @@ def run(cfg: StageConfig) -> None:
             train_cfg=train_cfg,
             frozen=True,  # KL 锚只做推理：跳过 fp32 提升，省一份主权重的主机内存（v9b OOM）
         )
+        anchor = anchor.to(device)
         anchor.eval()
         for p in anchor.parameters():
             p.requires_grad_(False)

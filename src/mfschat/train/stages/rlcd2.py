@@ -47,6 +47,7 @@ from ._common import (
     load_tokenizer,
     make_sampling_processor,
     maybe_apply_lora,
+    resolve_train_device,
     sanitize_logits,
     section,
 )
@@ -167,7 +168,11 @@ def run(cfg: StageConfig) -> None:
         cfg.model_name_or_path, model_cfg, section(cfg, "parallel"), cfg=cfg, train_cfg=train_cfg
     )
     model = maybe_apply_lora(model, cfg)
-    device = next(model.parameters()).device
+    # 设备放置：手写循环不走 Trainer，此前从未 .to()、模型全程驻留
+    # CPU（2026-11-01 Colab v9d 实测纯 CPU 跑 2074s）；ref 在下方
+    # 加载后同样 .to(device)
+    device = resolve_train_device(cfg)
+    model = model.to(device)
 
     ref_path = str(rc.get("ref_model") or cfg.model_name_or_path)
     ref = load_causal_lm(
@@ -178,6 +183,7 @@ def run(cfg: StageConfig) -> None:
         train_cfg=train_cfg,
         frozen=True,  # 冻结参考只做读出推理：跳过 fp32 提升，省一份主权重的主机内存（v9b OOM）
     )
+    ref = ref.to(device)
     ref.eval()
     for p in ref.parameters():
         p.requires_grad_(False)

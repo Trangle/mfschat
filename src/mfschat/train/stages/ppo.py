@@ -25,6 +25,7 @@ from ._common import (
     make_reward_adapters,
     match_frozen_dtype,
     maybe_apply_lora,
+    resolve_train_device,
     section,
 )
 from .base import StageConfig, register_stage
@@ -142,7 +143,11 @@ def run(cfg: StageConfig) -> None:
         cfg.model_name_or_path, model_cfg, section(cfg, "parallel"), cfg=cfg, train_cfg=train_cfg
     )
     policy = maybe_apply_lora(policy, cfg)
-    device = next(policy.parameters()).device
+    # 设备放置：手写循环不走 Trainer，此前从未 .to()、模型全程驻留
+    # CPU（GPU 空转）；统一经 resolve_train_device 定设备后搬 policy，
+    # ref 由 deepcopy 继承设备，critic/value_head 在下方 .to(device)
+    device = resolve_train_device(cfg)
+    policy = policy.to(device)
     ref = copy.deepcopy(policy).eval()
     for p in ref.parameters():
         p.requires_grad_(False)

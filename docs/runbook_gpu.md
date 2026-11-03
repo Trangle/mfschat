@@ -270,3 +270,13 @@ unsloth LoRA 加载、fa-auto 在 Turing 上正确降级 sdpa、安装与 CLI �
   0.4.9 配新 triton 导入失败、配 triton 3.2 又与 torch 2.11
   本体冲突——免费 Colab 版本矩阵无解，非 mfschat 代码问题，
   待其他栈（如 Kaggle 解锁）再验。
+- 2026-11-03 v10 代码后续批真机（7/7 PASS，单 T4 会话约 6 分钟）：
+  设备放置（resolve_train_device 统一口径，ppo/rlcd/rlcd2/treeopsd
+  全部拷贝加载后放置）与 deepcopy 回铸收尾（treeopsd behavior、
+  async_grpo rollout_model，全仓 4 处拷贝点清零 + AST 守卫）真机
+  确认。耗时对比即证据：rlcd2 全参形态 47.6s（v9d LoRA 形态纯
+  CPU 为 2074s）、rlcd 全参 55.3s、ppo LoRA 50.6s（v9c 纯 CPU
+  1115.8s）、treeopsd 24.4s、async_grpo hf 后端 115.4s 全过。
+  至此 rlcd/rlcd2 全参形态补验完成；PPO 双全参形态（约 15.8GB
+  显存）仍超 T4 上限，未验部分只剩它与 FA3/FA4（需 Hopper/
+  Blackwell）、sglang（环境矩阵，待其他栈）。

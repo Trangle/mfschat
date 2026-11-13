@@ -18,6 +18,7 @@ loss = -log σ(β·((lp_c - lp_ref_c) - (lp_r - lp_ref_r)))
 from __future__ import annotations
 
 from ._common import (
+    ListDataset,
     build_training_args,
     dpo_rows,
     load_causal_lm,
@@ -71,7 +72,6 @@ def cpo_loss(
 @register_stage("cpo")
 def run(cfg: StageConfig) -> None:
     import torch
-    from torch.utils.data import Dataset as TorchDataset
     from transformers import Trainer
 
     data_cfg = section(cfg, "data")
@@ -124,16 +124,6 @@ def run(cfg: StageConfig) -> None:
     args = build_training_args(cfg, train_cfg)
     args.remove_unused_columns = False
 
-    class _ListDataset(TorchDataset):
-        def __init__(self, feats):
-            self.feats = feats
-
-        def __len__(self):
-            return len(self.feats)
-
-        def __getitem__(self, i):
-            return self.feats[i]
-
     class CPOTrainer(Trainer):
         def __init__(self, *a, ref_model=None, **kw):
             super().__init__(*a, **kw)
@@ -185,7 +175,7 @@ def run(cfg: StageConfig) -> None:
     trainer = CPOTrainer(
         model=model,
         args=args,
-        train_dataset=_ListDataset(feats),
+        train_dataset=ListDataset(feats),
         data_collator=pref_collator,
         ref_model=ref_model,
         **maybe_muon_optimizers(model, train_cfg),

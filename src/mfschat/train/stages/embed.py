@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 from ._common import (
+    ListDataset,
     build_training_args,
     load_samples,
     load_tokenizer,
@@ -30,10 +31,63 @@ def embed_rows(samples) -> list[dict]:
     return rows
 
 
+class _EmbedCollator:
+    """embed collator 的可 pickle 实现（理由同 _common.CausalLmCollator）。"""
+
+    def __init__(self, pad_token_id):
+        self.pad_token_id = pad_token_id
+
+    def pad_batch(self, items: list[dict]) -> dict:
+        import torch
+
+        maxlen = max(len(it["input_ids"]) for it in items)
+        pad_id = self.pad_token_id
+        input_ids, attn = [], []
+        for it in items:
+            ids = list(it["input_ids"])
+            mask = [1] * len(ids)
+            ids += [pad_id] * (maxlen - len(ids))
+            mask += [0] * (maxlen - len(mask))
+            input_ids.append(ids)
+            attn.append(mask)
+        return {
+            "input_ids": torch.tensor(input_ids, dtype=torch.long),
+            "attention_mask": torch.tensor(attn, dtype=torch.long),
+        }
+
+    def __call__(self, batch: list[dict]) -> dict:
+        import torch
+
+        out = {}
+        qb = self.pad_batch([b["q"] for b in batch])
+        out["q_input_ids"], out["q_attention_mask"] = qb["input_ids"], qb["attention_mask"]
+        pb = self.pad_batch([b["p"] for b in batch])
+        out["p_input_ids"], out["p_attention_mask"] = pb["input_ids"], pb["attention_mask"]
+        # 难负例：K = 本 batch 最大条数；不足的行重复补齐但 mask 掉（不参与 loss）
+        k = max((len(b["n"]) for b in batch), default=0)
+        if k > 0:
+            neg_items = []
+            mask_rows = []
+            for b in batch:
+                ns = b["n"]
+                if ns:
+                    neg_items.extend([ns[i % len(ns)] for i in range(k)])
+                    mask_rows.append(
+                        [1] * len(ns) + [0] * (k - len(ns)) if len(ns) < k else [1] * k
+                    )
+                else:
+                    neg_items.extend([b["p"]] * k)  # 占位内容无所谓，会被 mask
+                    mask_rows.append([0] * k)
+            nb = self.pad_batch(neg_items)
+            out["n_input_ids"], out["n_attention_mask"] = nb["input_ids"], nb["attention_mask"]
+            out["n_k"] = k
+            out["n_mask"] = torch.tensor(mask_rows, dtype=torch.long)
+        return out
+
+
 @register_stage("embed")
 def run(cfg: StageConfig) -> None:
     import torch
-    from torch.utils.data import Dataset as TorchDataset
     from transformers import Trainer
 
     from mfschat.train.embed_model import build_biencoder, info_nce_loss, matryoshka_info_nce
@@ -68,56 +122,7 @@ def run(cfg: StageConfig) -> None:
             }
         )
 
-    def pad_batch(items: list[dict]) -> dict:
-        maxlen = max(len(it["input_ids"]) for it in items)
-        pad_id = tokenizer.pad_token_id
-        input_ids, attn = [], []
-        for it in items:
-            ids = list(it["input_ids"])
-            mask = [1] * len(ids)
-            ids += [pad_id] * (maxlen - len(ids))
-            mask += [0] * (maxlen - len(mask))
-            input_ids.append(ids)
-            attn.append(mask)
-        return {
-            "input_ids": torch.tensor(input_ids, dtype=torch.long),
-            "attention_mask": torch.tensor(attn, dtype=torch.long),
-        }
-
-    def collator(batch: list[dict]) -> dict:
-        out = {}
-        qb = pad_batch([b["q"] for b in batch])
-        out["q_input_ids"], out["q_attention_mask"] = qb["input_ids"], qb["attention_mask"]
-        pb = pad_batch([b["p"] for b in batch])
-        out["p_input_ids"], out["p_attention_mask"] = pb["input_ids"], pb["attention_mask"]
-        # 难负例：K = 本 batch 最大条数；不足的行重复补齐但 mask 掉（不参与 loss）
-        k = max((len(b["n"]) for b in batch), default=0)
-        if k > 0:
-            neg_items = []
-            mask_rows = []
-            for b in batch:
-                ns = b["n"]
-                if ns:
-                    neg_items.extend([ns[i % len(ns)] for i in range(k)])
-                    mask_rows.append(
-                        [1] * len(ns) + [0] * (k - len(ns)) if len(ns) < k else [1] * k
-                    )
-                else:
-                    neg_items.extend([b["p"]] * k)  # 占位内容无所谓，会被 mask
-                    mask_rows.append([0] * k)
-            nb = pad_batch(neg_items)
-            out["n_input_ids"], out["n_attention_mask"] = nb["input_ids"], nb["attention_mask"]
-            out["n_k"] = k
-            out["n_mask"] = torch.tensor(mask_rows, dtype=torch.long)
-        return out
-
-    class _DS(TorchDataset):
-        def __len__(self):
-            return len(feats)
-
-        def __getitem__(self, i):
-            return feats[i]
-
+    collator = _EmbedCollator(tokenizer.pad_token_id)
     model = build_biencoder(
         cfg.model_name_or_path,
         pooling=embed_cfg.get("pooling", "mean"),
@@ -156,7 +161,7 @@ def run(cfg: StageConfig) -> None:
     trainer = EmbedTrainer(
         model=model,
         args=args,
-        train_dataset=_DS(),
+        train_dataset=ListDataset(feats),
         data_collator=collator,
         **maybe_muon_optimizers(model, train_cfg),
     )

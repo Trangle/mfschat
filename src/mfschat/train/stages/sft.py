@@ -136,19 +136,26 @@ def _tokenize_mm_samples(samples, tokenizer, processor, max_length: int) -> list
     return out
 
 
-def _mm_collator(tokenizer, processor=None):
-    """多模态 collator：pad 文本三件套 + 媒体特征。
+class _MmCollator:
+    """_mm_collator 的可 pickle 实现（理由同 _common.CausalLmCollator）。
+
+    多模态 collator：pad 文本三件套 + 媒体特征。
 
     - processor 已编码的张量键（pixel_values 等）：逐样本堆叠；
     - audios 原始 payload：batch 级过 feature_extractor -> input_features；
     - videos 原始 payload：batch 级过 processor(videos=...) ->
       pixel_values_videos / video_grid_thw（不支持时退化为帧图 pixel_values）。
     """
-    import torch
 
-    pad_id = tokenizer.pad_token_id if tokenizer.pad_token_id is not None else 0
+    def __init__(self, tokenizer, processor=None) -> None:
+        self.processor = processor
+        self.pad_id = tokenizer.pad_token_id if tokenizer.pad_token_id is not None else 0
 
-    def collate(features: list[dict]) -> dict:
+    def __call__(self, features: list[dict]) -> dict:
+        import torch
+
+        pad_id = self.pad_id
+        processor = self.processor
         batch: dict[str, object] = {}
         for key in ("input_ids", "labels", "attention_mask"):
             vals = [f[key] for f in features if key in f and f[key] is not None]
@@ -184,7 +191,9 @@ def _mm_collator(tokenizer, processor=None):
         _add_video_features(batch, features, processor)
         return batch
 
-    return collate
+
+def _mm_collator(tokenizer, processor=None) -> _MmCollator:
+    return _MmCollator(tokenizer, processor)
 
 
 def _add_audio_features(batch: dict, features: list[dict], processor) -> None:

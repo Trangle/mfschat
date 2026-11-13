@@ -11,6 +11,7 @@ logprob 打分（与 serve.decide 完全同一打分方式）：
 from __future__ import annotations
 
 from ._common import (
+    ListDataset,
     build_training_args,
     load_causal_lm,
     load_samples,
@@ -86,11 +87,39 @@ def decision_items(samples) -> list[dict]:
     return items
 
 
+class _DecisionCollator:
+    """decision collator 的可 pickle 实现（理由同 _common.CausalLmCollator）。"""
+
+    def __init__(self, pad_token_id):
+        self.pad_token_id = pad_token_id
+
+    def __call__(self, batch: list[dict]) -> dict:
+        import torch
+
+        flat, groups = [], []
+        for b in batch:
+            groups.append((len(flat), len(b["seqs"]), b["target"], b["rejected"]))
+            flat.extend(b["seqs"])
+        maxlen = max(len(s["input_ids"]) for s in flat)
+        pad_id = self.pad_token_id
+        input_ids, attn = [], []
+        for s in flat:
+            ids = s["input_ids"]
+            input_ids.append([pad_id] * (maxlen - len(ids)) + ids)
+            attn.append([0] * (maxlen - len(ids)) + [1] * len(ids))
+        return {
+            "input_ids": torch.tensor(input_ids, dtype=torch.long),
+            "attention_mask": torch.tensor(attn, dtype=torch.long),
+            "opt_lens": torch.tensor([s["opt_len"] for s in flat], dtype=torch.long),
+            "seq_lens": torch.tensor([len(s["input_ids"]) for s in flat], dtype=torch.long),
+            "groups": groups,
+        }
+
+
 @register_stage("decision")
 def run(cfg: StageConfig) -> None:
     import torch
     import torch.nn.functional as F
-    from torch.utils.data import Dataset as TorchDataset
     from transformers import Trainer
 
     train_cfg = section(cfg, "train")
@@ -119,33 +148,7 @@ def run(cfg: StageConfig) -> None:
         seqs = [{"input_ids": ids, "opt_len": olen} for ids, olen in built]
         feats.append({"seqs": seqs, "target": it["target"], "rejected": it["rejected"]})
 
-    def collator(batch: list[dict]) -> dict:
-        flat, groups = [], []
-        for b in batch:
-            groups.append((len(flat), len(b["seqs"]), b["target"], b["rejected"]))
-            flat.extend(b["seqs"])
-        maxlen = max(len(s["input_ids"]) for s in flat)
-        pad_id = tokenizer.pad_token_id
-        input_ids, attn = [], []
-        for s in flat:
-            ids = s["input_ids"]
-            input_ids.append([pad_id] * (maxlen - len(ids)) + ids)
-            attn.append([0] * (maxlen - len(ids)) + [1] * len(ids))
-        return {
-            "input_ids": torch.tensor(input_ids, dtype=torch.long),
-            "attention_mask": torch.tensor(attn, dtype=torch.long),
-            "opt_lens": torch.tensor([s["opt_len"] for s in flat], dtype=torch.long),
-            "seq_lens": torch.tensor([len(s["input_ids"]) for s in flat], dtype=torch.long),
-            "groups": groups,
-        }
-
-    class _DS(TorchDataset):
-        def __len__(self):
-            return len(feats)
-
-        def __getitem__(self, i):
-            return feats[i]
-
+    collator = _DecisionCollator(tokenizer.pad_token_id)
     model = load_causal_lm(
         cfg.model_name_or_path,
         section(cfg, "model"),
@@ -192,7 +195,7 @@ def run(cfg: StageConfig) -> None:
     trainer = DecisionTrainer(
         model=model,
         args=args,
-        train_dataset=_DS(),
+        train_dataset=ListDataset(feats),
         data_collator=collator,
         **maybe_muon_optimizers(model, train_cfg),
     )

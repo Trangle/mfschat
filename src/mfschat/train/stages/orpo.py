@@ -11,6 +11,7 @@ odds = P/(1-P)，P 取 response 平均 token 概率。
 from __future__ import annotations
 
 from ._common import (
+    ListDataset,
     build_training_args,
     dpo_rows,
     load_causal_lm,
@@ -32,7 +33,6 @@ from .base import StageConfig, register_stage
 
 @register_stage("orpo")
 def run(cfg: StageConfig) -> None:
-    from torch.utils.data import Dataset as TorchDataset
     from transformers import Trainer
 
     data_cfg = section(cfg, "data")
@@ -70,16 +70,6 @@ def run(cfg: StageConfig) -> None:
     args = base_args
     args.remove_unused_columns = False
 
-    class _ListDataset(TorchDataset):
-        def __init__(self, feats):
-            self.feats = feats
-
-        def __len__(self):
-            return len(self.feats)
-
-        def __getitem__(self, i):
-            return self.feats[i]
-
     class ORPOTrainer(Trainer):
         def compute_loss(self, model, inputs, return_outputs=False, **kwargs):
             import torch.nn.functional as F
@@ -113,7 +103,7 @@ def run(cfg: StageConfig) -> None:
     trainer = ORPOTrainer(
         model=model,
         args=args,
-        train_dataset=_ListDataset(feats),
+        train_dataset=ListDataset(feats),
         data_collator=pref_collator,
         **maybe_muon_optimizers(model, train_cfg),
     )

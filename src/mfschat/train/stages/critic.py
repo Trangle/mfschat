@@ -35,6 +35,7 @@ from typing import Any
 from mfschat.data.schema import Role, Sample
 
 from ._common import (
+    ListDataset,
     build_training_args,
     load_samples,
     load_tokenizer,
@@ -96,10 +97,17 @@ def _tokenize_value(
     return {"input_ids": ids, "attention_mask": [1] * len(ids)}
 
 
-def _value_collator(pad_id: int):
-    def collate(features: list[dict[str, Any]]):
+class _ValueCollator:
+    """_value_collator 的可 pickle 实现（理由同 _common.CausalLmCollator：
+    只持有 pad_id，顶层类可被 DataLoader worker pickle）。"""
+
+    def __init__(self, pad_id: int) -> None:
+        self.pad_id = pad_id
+
+    def __call__(self, features: list[dict[str, Any]]):
         import torch
 
+        pad_id = self.pad_id
         maxlen = max(len(f["input_ids"]) for f in features)
         batch = {
             "input_ids": torch.tensor(
@@ -114,7 +122,9 @@ def _value_collator(pad_id: int):
         }
         return batch
 
-    return collate
+
+def _value_collator(pad_id: int) -> _ValueCollator:
+    return _ValueCollator(pad_id)
 
 
 def _load_value_model(
@@ -157,7 +167,6 @@ def _load_value_model(
 
 @register_stage("critic")
 def run(cfg: StageConfig) -> None:
-    from torch.utils.data import Dataset as TorchDataset
     from transformers import Trainer
 
     data_cfg = section(cfg, "data")
@@ -200,16 +209,6 @@ def run(cfg: StageConfig) -> None:
     args = build_training_args(cfg, train_cfg)
     args.remove_unused_columns = False
 
-    class _ListDataset(TorchDataset):
-        def __init__(self, feats):
-            self.feats = feats
-
-        def __len__(self):
-            return len(self.feats)
-
-        def __getitem__(self, i):
-            return self.feats[i]
-
     class CriticTrainer(Trainer):
         def compute_loss(self, model, inputs, return_outputs=False, **kwargs):
             returns = inputs.pop("returns")
@@ -233,7 +232,7 @@ def run(cfg: StageConfig) -> None:
     trainer = CriticTrainer(
         model=model,
         args=args,
-        train_dataset=_ListDataset(feats),
+        train_dataset=ListDataset(feats),
         data_collator=_value_collator(tokenizer.pad_token_id or 0),
         **maybe_muon_optimizers(model, train_cfg),
     )

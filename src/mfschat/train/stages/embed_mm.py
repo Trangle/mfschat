@@ -11,6 +11,7 @@
 from __future__ import annotations
 
 from ._common import (
+    ListDataset,
     build_training_args,
     load_samples,
     maybe_muon_optimizers,
@@ -74,10 +75,53 @@ def _get_processor(model_path: str, modality: str, trust_remote_code: bool):
         return AutoProcessor.from_pretrained(model_path, trust_remote_code=trust_remote_code)
 
 
+class _EmbedMmCollator:
+    """embed_mm collator 的可 pickle 实现（理由同 _common.CausalLmCollator）。"""
+
+    def __init__(self, mod_a, mod_b):
+        self.mod_a = mod_a
+        self.mod_b = mod_b
+
+    def collate_side(self, items: list[dict], modality: str) -> dict:
+        import numpy as np
+        import torch
+
+        if modality == "text":
+            maxlen = max(len(it["input_ids"]) for it in items)
+            pad_id = 0
+            input_ids, attn = [], []
+            for it in items:
+                ids = list(it["input_ids"])
+                input_ids.append(ids + [pad_id] * (maxlen - len(ids)))
+                attn.append([1] * len(ids) + [0] * (maxlen - len(ids)))
+            return {
+                "input_ids": torch.tensor(input_ids, dtype=torch.long),
+                "attention_mask": torch.tensor(attn, dtype=torch.long),
+            }
+        if modality == "image":
+            px = []
+            for it in items:
+                arr = np.asarray(it["pixel_values"])
+                if arr.ndim == 4 and arr.shape[0] == 1:  # 处理器自带 batch 维
+                    arr = arr[0]
+                px.append(arr)
+            return {"pixel_values": torch.tensor(np.stack(px), dtype=torch.float32)}
+        vals = [np.asarray(it["input_values"]).squeeze() for it in items]
+        maxlen = max(len(v) for v in vals)
+        padded = np.zeros((len(vals), maxlen), dtype=np.float32)
+        for i, v in enumerate(vals):
+            padded[i, : len(v)] = v
+        return {"input_values": torch.tensor(padded, dtype=torch.float32)}
+
+    def __call__(self, batch: list[dict]) -> dict:
+        return {
+            "a": self.collate_side([b["a"] for b in batch], self.mod_a),
+            "b": self.collate_side([b["b"] for b in batch], self.mod_b),
+        }
+
+
 @register_stage("embed_mm")
 def run(cfg: StageConfig) -> None:
-    import torch
-    from torch.utils.data import Dataset as TorchDataset
     from transformers import Trainer
 
     from mfschat.train.mm_embed_model import build_dual_tower, clip_loss
@@ -128,49 +172,7 @@ def run(cfg: StageConfig) -> None:
         for r in rows
     ]
 
-    def collate_side(items: list[dict], modality: str) -> dict:
-        import numpy as np
-
-        if modality == "text":
-            maxlen = max(len(it["input_ids"]) for it in items)
-            pad_id = 0
-            input_ids, attn = [], []
-            for it in items:
-                ids = list(it["input_ids"])
-                input_ids.append(ids + [pad_id] * (maxlen - len(ids)))
-                attn.append([1] * len(ids) + [0] * (maxlen - len(ids)))
-            return {
-                "input_ids": torch.tensor(input_ids, dtype=torch.long),
-                "attention_mask": torch.tensor(attn, dtype=torch.long),
-            }
-        if modality == "image":
-            px = []
-            for it in items:
-                arr = np.asarray(it["pixel_values"])
-                if arr.ndim == 4 and arr.shape[0] == 1:  # 处理器自带 batch 维
-                    arr = arr[0]
-                px.append(arr)
-            return {"pixel_values": torch.tensor(np.stack(px), dtype=torch.float32)}
-        vals = [np.asarray(it["input_values"]).squeeze() for it in items]
-        maxlen = max(len(v) for v in vals)
-        padded = np.zeros((len(vals), maxlen), dtype=np.float32)
-        for i, v in enumerate(vals):
-            padded[i, : len(v)] = v
-        return {"input_values": torch.tensor(padded, dtype=torch.float32)}
-
-    def collator(batch: list[dict]) -> dict:
-        return {
-            "a": collate_side([b["a"] for b in batch], mod_a),
-            "b": collate_side([b["b"] for b in batch], mod_b),
-        }
-
-    class _DS(TorchDataset):
-        def __len__(self):
-            return len(feats)
-
-        def __getitem__(self, i):
-            return feats[i]
-
+    collator = _EmbedMmCollator(mod_a, mod_b)
     model = build_dual_tower(
         tower_model(mod_a),
         mod_a,
@@ -197,7 +199,7 @@ def run(cfg: StageConfig) -> None:
     trainer = MMTrainer(
         model=model,
         args=args,
-        train_dataset=_DS(),
+        train_dataset=ListDataset(feats),
         data_collator=collator,
         **maybe_muon_optimizers(model, train_cfg),
     )

@@ -108,18 +108,72 @@ app.add_typer(data_app, name="data")
 def data_inspect(
     path: str = typer.Argument(..., help="数据文件（json/jsonl）"),
     format: str = typer.Option(None, "--format", "-f", help="强制指定格式"),
+    workflow: str = typer.Option(None, "--workflow", help="ReTrace 路由工作流 JSON"),
     limit: int = typer.Option(3, help="打印样本数"),
 ):
     """检查数据文件：格式识别、样本统计、模态分布"""
+    from pathlib import Path
+
     from mfschat.data.formats import load_file
     from mfschat.data.samples.manifest import DatasetManifest
+    from mfschat.data.samples.store import SampleStore
 
-    samples = load_file(path, format=format)
-    manifest = DatasetManifest.from_samples(path, samples)
-    console.print(manifest.summary())
+    samples = load_file(path, format=format, workflow=workflow)
+    store = SampleStore(Path(path).stem)
+    store.ingest(samples, source=path)
+    manifest = DatasetManifest.build(Path(path).stem, store)
+    console.print(manifest.to_yaml())
     for s in samples[:limit]:
         msgs = [(m.role.value, m.text_only()[:80]) for m in s.messages]
         console.print(msgs)
+
+
+retrace_app = typer.Typer(help="ReTrace 轨迹编译与路由", no_args_is_help=True)
+app.add_typer(retrace_app, name="retrace")
+
+
+@retrace_app.command("compile")
+def retrace_compile(
+    traces: str = typer.Argument(..., help="轨迹 JSONL（每步带 when+because）"),
+    output: str = typer.Option(..., "--output", "-o", help="输出工作流 JSON"),
+    name: str = typer.Option("retrace-workflow", help="工作流名"),
+    version: str = typer.Option("1.0.0", help="工作流版本"),
+    min_support: int = typer.Option(2, help="规则最小轨迹支持数"),
+):
+    """把带理由的运行轨迹编译成确定性工作流 JSON"""
+    from mfschat.retrace import compile_traces, load_traces
+
+    wf = compile_traces(load_traces(traces), name=name, version=version,
+                        min_support=min_support)
+    wf.save(output)
+    console.print(
+        f"[green]已编译[/green] {len(wf.rules)} 条规则、"
+        f"{len(wf.unproven)} 条未达支持度、失败步 {wf.failed_steps}，写入 {output}")
+
+
+@retrace_app.command("route")
+def retrace_route(
+    path: str = typer.Argument(..., help="数据文件（json/jsonl）"),
+    workflow: str = typer.Option(..., "--workflow", "-w", help="工作流 JSON"),
+):
+    """查编译工作流对某数据文件的格式路由（未命中回退启发式嗅探）"""
+    from mfschat.data.formats import detect_format
+    from mfschat.retrace import Workflow
+    from mfschat.retrace.data_router import route_format
+
+    wf = Workflow.load(workflow)
+    routed = route_format(path, wf)
+    if routed is not None:
+        console.print(f"[green]编译规则路由[/green] {routed}")
+    else:
+        from mfschat.retrace.data_router import _first_object
+
+        try:
+            fallback = detect_format(_first_object(path))
+        except ValueError:
+            console.print("[yellow]未命中编译规则[/yellow]，且回退嗅探也无法识别该文件格式")
+            return
+        console.print(f"[yellow]未命中编译规则[/yellow]，回退嗅探：{fallback}")
 
 
 @data_app.command("flywheel")

@@ -19,6 +19,8 @@ import json
 import os
 from typing import Any
 
+from torch.utils.data import Dataset as _TorchDataset
+
 from mfschat.data.schema import Message, Sample
 
 __all__ = [
@@ -392,8 +394,40 @@ def causal_lm_collator(tokenizer):
         pad_id = getattr(tokenizer, "eos_token_id", None)
     if pad_id is None:
         pad_id = 0
+    return CausalLmCollator(pad_id)
 
-    def collate(features: list[dict]) -> dict:
+
+class ListDataset(_TorchDataset):
+    """持有已编码样本列表的顶层 Dataset（可 pickle）。
+
+    各 stage 此前在 run() 里各定义一个本地 Dataset 子类闭包 feats；
+    Python 3.14 forkserver 下与 collator 同理不可 pickle（worker 要
+    序列化整个 dataset）。统一收口到这里：显式持有 feats、顶层类。
+    """
+
+    def __init__(self, feats: list) -> None:
+        self.feats = feats
+
+    def __len__(self) -> int:
+        return len(self.feats)
+
+    def __getitem__(self, i: int):
+        return self.feats[i]
+
+
+class CausalLmCollator:
+    """causal_lm_collator 的可 pickle 实现：只持有 pad_id（int）。
+
+    Python 3.14 起 Linux 的 multiprocessing 默认启动方式改为
+    forkserver，DataLoader worker 要求 collator 可 pickle——工厂
+    闭包不行，顶层类可以。此类与原闭包行为逐行一致。
+    """
+
+    def __init__(self, pad_id: int) -> None:
+        self.pad_id = pad_id
+
+    def __call__(self, features: list[dict]) -> dict:
+        pad_id = self.pad_id
         import torch
 
         if not features:
@@ -434,7 +468,6 @@ def causal_lm_collator(tokenizer):
             batch[key] = torch.tensor(padded, dtype=torch.long)
         return batch
 
-    return collate
 
 
 # ------------------------------------------------------------ 注意力实现选择

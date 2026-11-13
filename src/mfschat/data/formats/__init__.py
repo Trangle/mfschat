@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+from typing import Any
 
 from mfschat.data.formats import converters  # noqa: F401  (触发 @register_format)
 from mfschat.data.formats.registry import (
@@ -52,11 +53,18 @@ def _iter_json_objects(path: Path):
         raise ValueError(f"{path}: unsupported suffix '{suffix}' (use .json/.jsonl)")
 
 
-def load_file(path: str | Path, format: str | None = None) -> list[Sample]:
+def load_file(
+    path: str | Path,
+    format: str | None = None,
+    workflow: str | Path | Any = None,
+) -> list[Sample]:
     """加载数据文件 -> list[Sample].
 
     - format=None 时按首条非空对象启发式识别（detect_format），全文统一用该格式；
       pretrain 纯文本行文件建议显式传 format="pretrain_text"。
+    - workflow 给定时（编译好的 ReTrace 工作流对象或其 JSON 路径），
+      format=None 的识别先走编译规则路由（mfschat.retrace.data_router），
+      未命中再回退 detect_format；规则只能选已注册格式，不传时行为不变。
     - 记录内的相对外部引用（如 usp_intent 的 schema_path）以记录文件
       所在目录为基准解析（base_dir 透传给接受该参数的转换器）。
     - 转换失败抛带行号的 ValueError。
@@ -64,11 +72,19 @@ def load_file(path: str | Path, format: str | None = None) -> list[Sample]:
     p = Path(path)
     if not p.is_file():
         raise FileNotFoundError(f"data file not found: {path}")
+    wf = None
+    if workflow is not None:
+        from mfschat.retrace import Workflow
+        from mfschat.retrace.data_router import route_format
+
+        wf = workflow if isinstance(workflow, Workflow) else Workflow.load(workflow)
     samples: list[Sample] = []
     converter = None
     fmt_name = format
     for row_no, obj in _iter_json_objects(p):
         if converter is None:
+            if fmt_name is None and wf is not None:
+                fmt_name = route_format(p, wf)
             fmt_name = fmt_name or detect_format(obj)
             converter = get_format(fmt_name)
         try:
